@@ -10,6 +10,8 @@ from math import ceil, floor, isfinite
 CONFIG = {
     'backtest': {'start_date': '', 'end_date': ''},  # YYYYMMDD，按主图自然日期截取
     'account_id': '',  # 优先使用 QMT 模型交易界面所选 account
+    'holdings_throttle_min': 5,  # 实盘持仓刷新间隔，持仓或委托状态变化立即打印
+    'log_detail': False,        # 展开合约池多空评分和趋势指标
     'capital': 100000.,
     'products': {  # 产业链、夜盘结束 HHMM、回测乘数、最小价位
         'c.DF': ('grain', '2300', 10, 1),
@@ -43,6 +45,30 @@ Signal = namedtuple('Signal', 'score code direction kind atr time')
 TERMINAL = (53, 54, 56, 57)
 DIRECTIONS = (1, -1)
 MINUTE = timedelta(minutes=1)
+REASONS = {'B': '突破', 'P': '回调恢复', 'SL': '初始止损', 'TS': '移动止损',
+           'RED': '转弱减仓', 'TF': '继续转弱', 'REV': '反向确认', 'RC': '合约期限',
+           'RF': '风险超限', 'EX': '异常退出'}
+
+
+def _side(d):
+    return '多' if d > 0 else '空'
+
+
+def _action(reason, layer):
+    if layer is None:
+        return '减仓' if reason == 'RED' else '平仓'
+    return '加仓%d' % layer if layer else '开仓'
+
+
+def _stamp(t):
+    return t.strftime('%Y%m%d %H:%M') if t else '--'
+
+
+def _fmt(value):
+    try:
+        return '%.2f' % _number(value)
+    except (ValueError, TypeError, OverflowError):
+        return '--'
 
 
 def _price(x, tick, up):
@@ -439,14 +465,18 @@ class Book:
         self.pnl[s.product, d] += pnl
         self.fills[r.reason, r.layer, d] += qty
         r.done += qty
-        print('[F1成交]', stamp, r.ref, s.code, qty, price, '费用', fee, '余仓', p.qty,
-              '成本', p.avg, '保护价', p.stop)
+        print('  【%s成交】%s %s %s | %d手@%s 费用%.2f | 已成%d/%d手 余仓%d手 '
+              '成本%s 保护价%s | %s %s' %
+              (_action(r.reason, r.layer), _stamp(stamp), s.code, _side(d), qty, price, fee,
+               r.done, r.qty, p.qty, _fmt(p.avg), p.stop, REASONS.get(r.reason, r.reason), r.ref))
 
     def request(self, s, d, qty, price, reason, layer, atr, now):
         self.seq += 1
         r = Request(s, d, qty, price, reason, layer, atr, now, self.seq)
         self.pending[r.ref] = r
-        print('[F1委托]', now, r.ref, s.code, qty, price, 'ATR', atr)
+        print('  【触发%s】%s %s %s | %d手 报价%s ATR%.2f | %s %s' %
+              (_action(reason, layer), _stamp(now), s.code, _side(d), qty, price, atr,
+               REASONS.get(reason, reason), r.ref))
         return r
 
 
@@ -477,6 +507,9 @@ class Replay:
                 b.stats['停板'] += 1
             elif qty and (not r.opening or (now-r.time == MINUTE and side*(px-r.price) <= 0)):
                 b.fill(r, qty, px, s.fee*qty/2, now)
+            if r.qty > r.done:
+                print('  [回测撤余] %s %s | 未成交%d手 | %s' %
+                      (_stamp(now), s.code, r.qty-r.done, ref))
             del b.pending[ref]
         b.margin = unrealized = 0.
         for code, p in b.positions.items():
@@ -514,6 +547,9 @@ class Live:
         self.new = True
         self.book.peak = CONFIG['live_peak']
         self.quote_time = {}
+        self.rows = []
+        self.account = None
+        self.deal_count = 0
 
     def clock(self):
         return datetime.now(BJ).replace(tzinfo=None)
@@ -526,6 +562,7 @@ class Live:
             # 未调用柜台，立即释放本次预占。退出目标仍然保留。
             self.book.pending.pop(r.ref)
             self.book.stats['报单前报价过期'] += 1
+            print('  [未报单] %s 报价过期 | %s' % (r.spec.code, r.ref))
             return
         # 四键平昨优先，由 QMT 按今昨仓拆分，不使用可反手的两键指令。
         op = (0 if r.d > 0 else 3) if r.opening else (7 if r.d > 0 else 9)
@@ -534,7 +571,7 @@ class Live:
             passorder(op, 1101, self.acct, r.spec.code, 11, r.price, r.qty,
                       'F1', 1, r.ref, self.context)
         except Exception as exc:
-            print('[F1] 委托结果未知，保留占用', r.ref, exc)
+            print('  [委托警报] 委托结果未知，保留占用', r.ref, exc)
 
     def cancel(self, r, now):
         if r.cancel_at and (now-r.cancel_at).total_seconds() < 5:
@@ -545,7 +582,7 @@ class Live:
                 try:
                     cancel(row.m_strOrderSysID, self.acct, 'FUTURE', self.context)
                 except Exception as exc:
-                    print('[F1] 撤单结果未知', r.ref, exc)
+                    print('  [委托警报] 撤单结果未知', r.ref, exc)
 
     def sync(self, now, bars):
         self.ready = False
@@ -572,7 +609,7 @@ class Live:
             # 冷启动没有可信的历史高水位、开仓批次或今日交易事件，禁止猜测。
             if b.peak <= 0 or held or deals or orders or b.margin:
                 b.halted = True
-                print('[F1] 无法完整恢复历史状态，禁止开加，未识别的仓位和挂单请人工核对')
+                print('  [持仓保护] 无法完整恢复历史状态，禁止开加，未识别的仓位和挂单请人工核对')
             self.new = False
         by_ref = {}
         foreign = set()
@@ -609,7 +646,8 @@ class Live:
                     and sum(x.m_nVolumeTotalOriginal for x in rows) == r.qty
                     and sum(x.m_nVolumeTraded for x in rows) == r.done):
                 if r.done != r.qty:
-                    print('[F1] 撤余或拒单', ref, '实成', r.done)
+                    print('  [撤余或拒单] %s %s | 实成%d/%d手 | %s' %
+                          (_stamp(now), r.spec.code, r.done, r.qty, ref))
                 del b.pending[ref]
         expected = Counter()
         for code, p in b.positions.items():
@@ -618,6 +656,8 @@ class Live:
             if p.qty == held[k] and code not in foreign:
                 self.free[code] = min(p.qty, free[k])
         self.ready = not foreign and held == expected and (bool(held) or not b.margin)
+        self.account, self.rows = a, positions
+        self.deal_count = len(deals)
         if not self.ready:
             _warn('sync', '持仓或委托不匹配，暂停增仓并保留原账本')
 
@@ -643,17 +683,17 @@ def _time(value):
 
 def _warn(key, msg):
     if key not in G.warnings:
-        print('[F1]', msg)
+        print('  [提示]', msg)
         G.warnings.add(key)
 
 
-def _market(C, codes, end, count, daily=False):
+def _market(C, codes, end, count, daily=False, period='1m'):
     if not codes:
         return {}
     fields = ['open', 'high', 'low', 'close', 'volume', 'openInterest']
     if daily:
         fields += ['amount', 'settle']
-    period = '1d' if daily else '1m'
+        period = '1d'
     try:
         frames = C.get_market_data_ex(['time']+fields, list(codes), period=period,
                                       end_time=end.strftime('%Y%m%d%H%M%S'), count=count,
@@ -665,7 +705,7 @@ def _market(C, codes, end, count, daily=False):
             for code in codes:
                 single.update(_market(C, [code], end, count, True))
             return single
-        _warn(period, '行情查询失败 %s' % exc)
+        _warn(period, '%s 行情查询失败 %s' % (period, exc))
         return {}
     result = {}
     for code, frame in (frames or {}).items():
@@ -749,6 +789,7 @@ def _select(C, now):
         return
     book = G.book
     G.main, G.specs, G.warnings, G.reported = {}, {}, set(), set()
+    print('获取商品期货主力合约... 上一交易日 %s，按持仓量、成交额排序' % prev.date())
     for product in products:
         months = dict(_months(product, prev))
         daily = _market(C, months, prev.replace(hour=15), 1, True)
@@ -762,7 +803,9 @@ def _select(C, now):
                 oi, _, volume, settle = daily[code][-1]
                 s = _spec(C, product, code, months[code], settle, prev)
             except Exception as exc:
-                _warn(code, '合约不可用 %s %s' % (code, exc))
+                missing_terms = isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], tuple)
+                why = '未配置当期 live_terms' if missing_terms else str(exc)
+                _warn(code, '合约不可用 %s %s' % (code, why))
                 continue
             G.specs[code] = s
             if code in book.positions:
@@ -772,10 +815,15 @@ def _select(C, now):
                 G.main[product] = code
             elif code == main:
                 book.stats['交割或流动性'] += 1
+            if code == main:
+                print('  [合约信息] %s | 有日线%d/%d个月份 持仓量%.0f 成交量%.0f | 乘数%s 最小价位%s | %s' %
+                      (code, len(daily), len(months), oi, volume, s.mult, s.tick,
+                       '入池' if product in G.main else '临近交割或流动性不足'))
     G.series = {k: v for k, v in G.series.items() if k in book.positions or k in G.main.values()}
     G.prev, G.calendar = prev, end
     book.base, book.paused = book.equity, False
-    print('[F1] 上一交易日', prev.date(), '候选', G.main)
+    print('  [选品结果] %s | 白名单%d个 入池%d个 | %s' %
+          (_stamp(now), len(products), len(G.main), '、'.join(sorted(G.main.values())) or '空'))
 
 
 def _bars(C, stamp):
@@ -840,6 +888,11 @@ def _protect(p, now, bar, q, series):
         p.trail(q.last, atr)
     if bar and series:
         p.review(h, list(series.minutes))
+        if h and h.time == bar.time:
+            print('  [持仓复核] %s %s %s %d手 | 成本%s 极值%s 保护价%s | %s' %
+                  (_stamp(now), p.spec.code, _side(p.d), p.qty, _fmt(p.avg), p.extreme, p.stop, _holding_note(p)))
+            if CONFIG['log_detail']:
+                _score_line(h)
 
 
 def _manage(now, quotes):
@@ -879,32 +932,45 @@ def _candidates(now, bars, quotes):
     for product, code in G.main.items():
         if code not in bars or code not in quotes:
             b.stats['缺行情'] += 1
+            G.entry_notes[code] = '缺已收1m线' if code not in bars else '缺有效快照'
             continue
         series, s = G.series[code], G.specs[code]
         h, q = series.hour, quotes[code]
         if not h or not series.valid:
             b.stats['预热'] += 1
+            G.entry_notes[code] = '60m预热或数据不足'
             continue
         if code not in G.reported:
             G.reported.add(code)
             for d in DIRECTIONS:
                 stop = _stop(s, d, q.last, h.atr)
                 qty, why = size(s, d, q.last, h.atr, b.budget(s))
-                print('[F1测算]', now, code, d, '乘数/跳价/跳盈亏', s.mult, s.tick, s.mult*s.tick,
-                      '单手保证金', _margin(s, d, q.last), 'ATR', h.atr,
-                      '单手风险', _risk(s, d, q.last, stop), '首仓上限', qty, why)
+                print('  [首仓测算] %s %s %s | 每跳%.2f 单手保证金%.2f ATR%.2f 单手风险%.2f | 上限%d手 %s' %
+                      (_stamp(now), code, _side(d), s.mult*s.tick, _margin(s, d, q.last), h.atr,
+                       _risk(s, d, q.last, stop), qty, why))
+            if CONFIG['log_detail'] and not G.live:
+                _score_line(h)
         sig = series.signal(code)
         if not sig:
+            slot = _slot(now, series.night)
+            if slot and (slot[2] or slot[1] < CONFIG['minutes_left']):
+                G.entry_notes[code] = '尾段或剩余交易时间不足'
+            elif not h.kinds:
+                G.entry_notes[code] = '趋势或评分未达标'
+            else:
+                G.entry_notes[code] = '等待1m确认' + '、'.join(_side(d)+REASONS[k] for d, k in h.kinds.items())
             continue
         b.stats['信号'] += 1
         if (now >= s.deadline or any(p.spec.product == product and k != code for k, p in b.positions.items())
                 or any(r.spec.product == product for r in b.pending.values())
                 or h.time <= b.cooldown.get(product, datetime.min)):
             b.stats['冷却或锁定'] += 1
+            G.entry_notes[code] = '冷却或锁定'
             continue
         if not (0 < q.bid <= q.ask and q.ask-q.bid <= CONFIG['spread_ticks']*s.tick
                 and s.low+CONFIG['limit_ticks']*s.tick <= q.bid <= q.ask <= s.high-CONFIG['limit_ticks']*s.tick):
             b.stats['盘口'] += 1
+            G.entry_notes[code] = '价差或涨跌停限制'
             continue
         signals.append(sig)
     return sorted(signals, key=lambda x: (-x.score, x.code))
@@ -919,18 +985,350 @@ def _enter(now, bars, quotes):
         limit = round((q.ask if d > 0 else q.bid) + d*CONFIG['slip_ticks']*s.tick, 10)
         if not s.low < limit < s.high:
             b.stats['盘口'] += 1
+            G.entry_notes[code] = '委托价超限'
             continue
         if p and (d*(q.last-p.avg)*s.mult <= _cost(s) or
                   d*(q.last-p.last_price) < CONFIG['add_atr']*p.last_atr):
             b.stats['浮盈或间距'] += 1
+            G.entry_notes[code] = '浮盈或加仓间距不足'
             continue
         qty, reason = size(s, d, limit, sig.atr, b.budget(s), p)
         if not qty:
             b.stats[reason] += 1
+            G.entry_notes[code] = reason
             continue
         layer = len(p.batches) if p else 0
-        print('[F1信号]', sig, '层级', layer)
+        print('  [交易信号] %s %s %s | %s 评分%d ATR%.2f | %s%d手' %
+              (_stamp(sig.time), code, _side(d), REASONS[sig.kind], sig.score, sig.atr,
+               _action(sig.kind, layer), qty))
         G.broker.submit(b.request(s, d, qty, limit, sig.kind, layer, sig.atr, now))
+
+
+# ---- 实盘只读监测。独立保存当分钟看到的行情，不补写交易缓存、成交或归属。 ----
+def _positive(row, *names):
+    for name in names:
+        try:
+            x = _number(getattr(row, name, None))
+            if x > 0:
+                return x
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+
+def _account_snapshot(a):
+    print('  [账户信息] 实盘/模拟账户启动资金快照(%s)' % G.broker.acct)
+    for label, field in [('可用金额', 'm_dAvailable'), ('动态权益', 'm_dBalance'),
+                         ('期初权益', 'm_dPreBalance'), ('占用保证金', 'm_dCurrMargin'),
+                         ('冻结保证金', 'm_dFrozenMargin'), ('持仓盈亏', 'm_dPositionProfit')]:
+        print('    %s: %s' % (label, _fmt(getattr(a, field, None))))
+    equity = _positive(a, 'm_dBalance')
+    base = _positive(a, 'm_dPreBalance')
+    if equity and base:
+        print('  [资金对账] 动态权益%.2f vs 期初权益%.2f（差异%+.2f）' % (equity, base, equity-base))
+    G.watch.snapshot = bool(equity and base)
+
+
+def _holdings(rows):
+    # 同一合约可能分今昨仓、多空方向返回。按合约和方向汇总，缺成本时不猜。
+    groups = {}
+    for row in rows:
+        if row.m_nVolume > 0:
+            key = (_code(row), {48: 1, 49: -1}[row.m_nDirection])
+            groups.setdefault(key, []).append(row)
+    result = {}
+    for key, items in groups.items():
+        qty = sum(r.m_nVolume for r in items)
+        free = sum(max(0, r.m_nCanUseVolume) for r in items)
+        costs = [_positive(r, 'm_dOpenPrice', 'm_dAvgOpenPrice') for r in items]
+        avg = sum(r.m_nVolume*x for r, x in zip(items, costs))/qty if all(costs) else None
+        result[key] = (qty, free, avg, items[0])
+    return result
+
+
+def _holding_line(key, item, px, source, pos=None, note='仅展示，不自动平仓'):
+    code, d = key
+    qty, free, cost, row = item
+    extra = ''
+    if pos:
+        cost = pos.avg
+        extra = ' 分批%s手 极值%s 保护价%s' % ('+'.join(map(str, pos.batches)), pos.extreme, pos.stop)
+    ret = '%+.2f%%' % (d*(px/cost-1)*100) if cost and px else '--'
+    print('    持 %s %s %s | %d手 可平%d手 成本%s 现%s 浮盈%s%s | %s | %s' %
+          (code, getattr(row, 'm_strInstrumentName', '') or '', _side(d), qty, free, _fmt(cost),
+           _fmt(px), ret, extra, source, note))
+
+
+def _startup_account():
+    try:
+        accounts = get_trade_detail_data(G.broker.acct, 'FUTURE', 'account')
+        if accounts:
+            _account_snapshot(accounts[0])
+        else:
+            print('  [账户信息] 账户未就绪，盘中重试')
+        held = _holdings(get_trade_detail_data(G.broker.acct, 'FUTURE', 'position'))
+        print('  [持仓对账] 账户返回%d笔持仓（按合约及方向汇总），首根有效分钟线核对归属' % len(held))
+        for key, item in sorted(held.items()):
+            _holding_line(key, item, _positive(item[3], 'm_dLastPrice'), '账户快照，时间未核实', note='待核对')
+    except Exception as exc:
+        print('  [账户信息] 启动查询未就绪，盘中重试（%s）' % exc)
+
+
+def _watch_prices(C, now, codes, latest):
+    """只显示当分钟有效收盘、有时间的快照或最近已结束的 5m。"""
+    stamp = now.replace(second=0, microsecond=0)
+    prices = {k: (b.close, '1m '+stamp.strftime('%H:%M'))
+              for k, b in latest.items() if b.time == stamp}
+    missing = sorted(codes-set(prices))
+    if not missing:
+        return prices
+    try:
+        ticks = C.get_full_tick(missing) or {}
+    except Exception:
+        ticks = {}
+    for code in missing:
+        try:
+            tick = ticks[code]
+            t = _time(tick.get('time') or tick['timetag'])
+            px = _number(tick['lastPrice'])
+            if (stamp <= t <= now and (now-t).total_seconds() <= CONFIG['quote_seconds']
+                    and px > 0 and _number(tick.get('volume', 0)) > 0):
+                prices[code] = (px, '1m缺失，快照 '+t.strftime('%H:%M:%S'))
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError, OSError):
+            continue
+    missing = sorted(codes-set(prices))
+    backup = _market(C, missing, stamp, 3, period='5m')
+    for code in missing:
+        five = backup.get(code)
+        if five and stamp-five[-1].time < 5*MINUTE:
+            bar = five[-1]
+            prices[code] = (bar.close, '1m缺失，5m %s（落后%d分钟）' %
+                            (bar.time.strftime('%H:%M'), (stamp-bar.time)//MINUTE))
+        elif code in latest:
+            t = latest[code].time
+            prices[code] = (None, '行情过期，末根1m %s（落后%d分钟）' %
+                            (t.strftime('%H:%M'), (stamp-t)//MINUTE))
+        else:
+            prices[code] = (None, '无有效行情（缺失、无量或过期）')
+    return prices
+
+
+def _session(stamp, night):
+    """按连续交易时段计数。夜盘跨午夜仍以开盘当天为锚点。"""
+    if not _slot(stamp, night):
+        return None
+    m = stamp.hour*60+stamp.minute
+    for start, end in ((540, 615), (630, 690), (810, 900)):
+        if start < m <= end:
+            return stamp-(m-start)*MINUTE
+    return stamp-((m-1260) % 1440)*MINUTE
+
+
+def _holding_note(p):
+    if p.target is not None:
+        return '%s，目标%d手' % (REASONS.get(p.reason, p.reason), p.target)
+    if p.reduced:
+        return '已减仓，余仓保护中'
+    if p.frozen:
+        return '转弱后禁止加仓'
+    if G.main.get(p.spec.product) != p.spec.code:
+        return '非当前候选，仅保护旧仓'
+    return '未触发退出条件'
+
+
+class Monitor:
+    def __init__(self):
+        self.interval = CONFIG['holdings_throttle_min']
+        self.start = G.broker.clock().replace(second=0, microsecond=0)
+        self.night = max((x[1] for x in CONFIG['products'].values() if x[1]),
+                         key=lambda n: (_hm(n)-1260) % 1440, default=None)
+        self.receipts, self.latest = {}, {}
+        self.main_tag = self.last_print = self.last_callback = self.signature = None
+        self.pool = None
+        self.snapshot = self.stopped = False
+
+    def active(self, code, stamp):
+        symbol, exchange = code.split('.')
+        product = symbol.rstrip('0123456789')+'.'+exchange
+        params = CONFIG['products'].get(product)
+        return _slot(stamp, params[1] if params else self.night)
+
+    def sample(self, C, now, bars, synced=True, timer=False):
+        stamp = now.replace(second=0, microsecond=0)
+        start = _session(stamp, self.night)
+        if start is None:
+            return
+        broker, b = G.broker, G.book
+        due = not self.last_print or self.last_print <= start or stamp-self.last_print >= self.interval*MINUTE
+        if not timer:
+            self.last_callback = stamp
+            self.receipts = {t: r for t, r in self.receipts.items() if stamp-t < self.interval*MINUTE}
+            if not synced:
+                self.receipts[stamp] = None
+                if not due and self.signature == 'failed':
+                    return
+                self.signature = 'failed'
+                print('  [行情警报] %s | handlebar 已收到，账户查询失败，持仓未核实' % _stamp(stamp))
+            elif not self.snapshot:
+                _account_snapshot(broker.account)
+        readonly = timer or not synced
+        if readonly:
+            self.last_print = stamp
+            raw = get_trade_detail_data(broker.acct, 'FUTURE', 'position')
+            if raw is None:
+                raise ValueError('持仓查询未就绪')
+        else:
+            raw = broker.rows
+        held = _holdings(raw)
+        codes = {k[0] for k in held if self.active(k[0], stamp)}
+        previous = self.receipts.get(stamp) or {}
+        latest = {} if readonly else {k: self.latest[k] for k in codes if k in previous and k in self.latest}
+        latest.update({k: bars[k] for k in codes if k in bars})
+        missing = codes-set(latest)-(set() if readonly else set(previous))
+        if missing:
+            latest.update({k: v[-1] for k, v in _market(C, sorted(missing), stamp, 3).items()})
+        managed, notes = {}, {}
+        if not readonly:
+            self.latest = latest
+            # 记录当时实收，后到的历史线不会抹掉此前的缺口。
+            self.receipts[stamp] = {k: k in latest and latest[k].time == stamp for k in codes}
+            for key, item in held.items():
+                code, d = key
+                p = b.positions.get(code)
+                if p and p.d == d and p.qty == item[0] and code in broker.free:
+                    managed[key] = p
+                    notes[key] = 'F1管理，'+_holding_note(p)
+                else:
+                    notes[key] = '未核实为 F1 持仓，仅展示，不自动平仓'
+            pending = tuple(sorted((r.ref, r.done, bool(r.cancel_at)) for r in b.pending.values()))
+            signature = (sorted((k, v[:2], notes[k]) for k, v in held.items()), pending,
+                         b.factor, broker.ready, broker.deal_count)
+            changed = signature != self.signature
+            if changed:
+                print('  [持仓对账] 账户%d笔持仓 | F1管理%d笔 仅展示%d笔 | 在途%d笔 账户返回成交%d笔' %
+                      (len(held), len(managed), len(held)-len(managed), len(pending), broker.deal_count))
+            session_end = _slot(stamp, self.night)[1] == 0 and self.last_print != stamp
+            if not (changed or due or session_end):
+                return
+            self.signature = signature
+            print('  ── 持仓状况 %s | 账户持仓%d笔 可用:%s 权益:%s 保证金:%s | %s ──' %
+                  (_stamp(stamp), len(held), _fmt(b.available), _fmt(b.equity), _fmt(b.margin), _risk_note()))
+            for r in b.pending.values():
+                print('    在途 %s %s %s | 已成%d/%d手 %s | %s' %
+                      (r.spec.code, _side(r.d), _action(r.reason, r.layer), r.done, r.qty,
+                       '待撤' if r.cancel_at else '待确认', r.ref))
+        self.last_print = stamp
+        window = [stamp-i*MINUTE for i in reversed(range(self.interval))
+                  if stamp-i*MINUTE > start and stamp-i*MINUTE >= self.start]
+        missed = [t.strftime('%H:%M') for t in window if t not in self.receipts]
+        failed = [t.strftime('%H:%M') for t in window if t in self.receipts and self.receipts[t] is None]
+        print('  [行情监测] 北京时间 %s | 最近主图标签 %s | handlebar 已处理分钟 %d/%d%s%s' %
+              (now.strftime('%H:%M:%S'), _stamp(self.main_tag), len(window)-len(missed), len(window),
+               ' | 未处理 '+','.join(missed) if missed else '',
+               ' | 账户查询失败 '+','.join(failed) if failed else ''))
+        prices = _watch_prices(C, now, codes, latest)
+        for key, item in sorted(held.items()):
+            code = key[0]
+            px, source = prices.get(code, (None, '非该品种交易时段'))
+            samples = [t for t in window if code in (self.receipts.get(t) or {})]
+            if samples:
+                gaps = [t.strftime('%H:%M') for t in samples if not self.receipts[t][code]]
+                source += ' | 1m有效 %d/%d' % (len(samples)-len(gaps), len(samples))
+                if gaps:
+                    source += ' 缺失 '+','.join(gaps)
+            _holding_line(key, item, px, source, managed.get(key), notes.get(key, '只读检查'))
+        for code, p in sorted(b.positions.items()):
+            if (code, p.d) not in held:
+                print('    [持仓警报] 账户未返回 %s %s，F1账本仍有%d手，待核对' % (code, _side(p.d), p.qty))
+        if not held and not b.positions and not b.margin:
+            print('    持仓: 空')
+        elif not held and b.margin:
+            print('    [持仓警报] 未查到持仓，账面仍有保证金占用，待核对')
+
+
+def _watch_timer(ContextInfo):
+    """只读。无回调时独立检查，不能补跑交易逻辑或改写实盘报价时间。"""
+    if not G.live or G.watch.stopped:
+        return
+    w = G.watch
+    now = G.broker.clock()
+    stamp = now.replace(second=0, microsecond=0)
+    first = _session(stamp, w.night)
+    if first is None or first.weekday() >= 5:
+        return
+    if stamp-max(first, w.start, w.last_print or first) < w.interval*MINUTE:
+        return
+    if w.last_callback and stamp-w.last_callback < 2*MINUTE:
+        return
+    try:
+        if not w.last_callback or w.last_callback <= first:
+            symbol, exchange = next(iter(CONFIG['products'])).split('.')
+            dates = ContextInfo.get_trading_dates(symbol+'00.'+exchange, '', first.strftime('%Y%m%d'), 2, '1d')
+            if not any(_time(t).date() == first.date() for t in dates):
+                return
+        print('  [行情警报] %s | handlebar 未及时处理，最后有效分钟 %s | 定时器只读检查' %
+              (_stamp(stamp), _stamp(G.last)))
+        w.sample(ContextInfo, now, {}, timer=True)
+    except Exception as exc:
+        w.last_print = stamp
+        print('  [行情警报] 只读监测查询失败（%s）' % exc)
+
+
+def _risk_note():
+    if not G.broker.trusted():
+        return '持仓或委托未核实，暂停开加'
+    if G.book.halted or G.book.paused or not G.book.factor:
+        return '风控暂停开加'
+    return '新增风险减半' if G.book.factor < 1 else '允许评估开加'
+
+
+def _pool_status(stamp):
+    b = G.book
+    rows = []
+    for product, code in sorted(G.main.items()):
+        series = G.series.get(code)
+        h = series.hour if series else None
+        why = G.entry_notes.get(code, '等待分钟信号')
+        if not _slot(stamp, CONFIG['products'][product][1]):
+            why = '非交易时段'
+        elif any(r.spec.product == product for r in b.pending.values()):
+            why = '委托未完成'
+        elif any(p.spec.product == product and k != code for k, p in b.positions.items()):
+            why = '旧合约尚未清仓'
+        elif code in b.positions and b.positions[code].target is not None:
+            why = '退出处理中'
+        elif not b.factor or not G.broker.trusted():
+            why = _risk_note()
+        elif code in b.positions and b.positions[code].frozen:
+            why = '已持仓，冻结加仓'
+        elif code in b.positions:
+            why = '已持仓，'+why
+        rows.append((code, why, h))
+    key = (G.prev, tuple((code, why, h.time if h else None) for code, why, h in rows))
+    if key == G.watch.pool:
+        return
+    G.watch.pool = key
+    print('  ── 合约池状况 %s | 池%d个 可用:%s | %s ──' %
+          (_stamp(stamp), len(rows), _fmt(b.available), _risk_note()))
+    if not rows:
+        print('    原始池: 空，请核对选品结果及合约参数')
+    for code, why, h in rows:
+        print('    原始池 %s | %s' % (code, why))
+        if CONFIG['log_detail'] and h:
+            _score_line(h)
+
+
+def _score_line(h):
+    print('      60m %s | 多%d 空%d | 快斜率%+.2f 慢斜率%+.2f ATR%.2f ADX%.2f ER%.2f' %
+          (_stamp(h.time), h.scores[1], h.scores[-1], h.s5, h.s10, h.atr, h.adx, h.er))
+
+
+def _status(C, now, bars, synced):
+    try:
+        G.watch.sample(C, now, bars, synced)
+        if synced:
+            _pool_status(now.replace(second=0, microsecond=0))
+    except Exception as exc:
+        _warn('status', '只读状态打印异常（%s）' % exc)
 
 
 class State:
@@ -942,6 +1340,8 @@ G = State()
 
 def init(ContextInfo):
     cfg = CONFIG['backtest']
+    if type(CONFIG['holdings_throttle_min']) is not int or CONFIG['holdings_throttle_min'] <= 0:
+        raise ValueError('持仓刷新间隔必须为正整数分钟')
     start, end = cfg['start_date'], cfg['end_date']
     if bool(start) != bool(end):
         raise ValueError('回测起止日期必须成对填写')
@@ -960,17 +1360,40 @@ def init(ContextInfo):
     G.calendar = G.prev = G.last = None
     G.series, G.specs, G.main, G.reported, G.warnings = {}, {}, {}, set(), set()
     G.book = Book()
+    G.entry_notes = {}
+    print('=' * 50)
+    print('商品期货双向波段 F1 — 60分钟趋势 + 1分钟突破与回调恢复')
+    print('=' * 50)
+    print('  [运行模式] %s | 1分钟主图 | 预热%d根60m线 | 白名单 %s' %
+          ('实盘/模拟' if G.live else '内存回测 '+start+' 至 '+end,
+           CONFIG['warmup'], '、'.join(CONFIG['products'])))
+    print('  [仓位限制] 首仓%.1f%% 单品种%.1f%% 组合%.1f%% | 最多加仓%d次' %
+          (100*CONFIG['initial_margin'], 100*CONFIG['product_margin'],
+           100*CONFIG['portfolio_margin'], CONFIG['max_adds']))
     if G.live:
         acct = str(globals().get('account') or CONFIG['account_id']).strip()
         if not acct or str(globals().get('accountType', 'FUTURE')).upper() != 'FUTURE':
             raise ValueError('请在模型交易界面选择期货账号')
         ContextInfo.accountid = acct
         G.broker = Live(G.book, ContextInfo, acct)
-        print('[F1] 实盘/模拟，须核实账户费率、历史高水位和交易权限')
+        G.watch = Monitor()
+        _startup_account()
+        print('  [持仓保护] 仅管理成交归属与账户数量均核实的 F1 仓位，须核实费率、高水位和交易权限')
+        print('  [行情监测] 每%d分钟打印持仓和数据覆盖情况' % G.watch.interval)
+        try:
+            try:
+                ContextInfo.run_time('_watch_timer', '60nSecond', '2026-01-01 09:00:00')
+            except TypeError:
+                market = next(iter(CONFIG['products'])).split('.')[1]
+                ContextInfo.run_time('_watch_timer', '60nSecond', '2026-01-01 09:00:00', market)
+            print('  [行情监测] 已注册独立定时检查，仅用于发现分钟回调中断')
+        except Exception as exc:
+            print('  [行情监测] 定时检查不可用，仅在 handlebar 中打印（%s）' % exc)
     else:
         G.broker = Replay(G.book)
-        print('[F1] 内存回测', start, end, '权益', CONFIG['capital'], '假设保证金率',
-              CONFIG['bt_margin'], '双边费用', CONFIG['bt_fee'], '每边滑点', CONFIG['slip_ticks'])
+        print('  [账户信息] 回测账户启动资金快照 | 期初权益%.2f 可用金额%.2f' % (G.book.equity, G.book.available))
+        print('  [回测假设] 保证金率%.2f%% 双边费用%.2f 每边滑点%s跳' %
+              (100*CONFIG['bt_margin'], CONFIG['bt_fee'], CONFIG['slip_ticks']))
 
 
 def handlebar(ContextInfo):
@@ -982,6 +1405,7 @@ def handlebar(ContextInfo):
     if G.live:
         now = G.broker.clock().replace(microsecond=0)
         minute = now.replace(second=0)
+        G.watch.main_tag = stamp
         if stamp not in (minute, minute+MINUTE):
             return
         stamp = minute
@@ -1020,6 +1444,8 @@ def handlebar(ContextInfo):
         for r in list(b.pending.values()):
             if r.opening:
                 G.broker.cancel(r, now)
+        if G.live:
+            _status(C, now, bars, False)
         return
     b.update_risk()
     b.check_limits()
@@ -1028,21 +1454,38 @@ def handlebar(ContextInfo):
     _manage(now, quotes)
     if fresh:
         G.last = stamp
+        G.entry_notes = {}
         if (calendar_ok and G.broker.trusted() and all(
                 k in quotes and k in G.specs and p.target is None for k, p in b.positions.items())):
             _enter(now, bars, quotes)
+        elif G.live:
+            G.entry_notes = {k: '持仓行情、合约参数或退出状态待核对' for k in G.main.values()}
         if stamp.hour == 15 and stamp.minute == 0:
             _summary()
+    if G.live:
+        _status(C, now, bars, True)
 
 
 def _summary():
     b = G.book
-    print('[F1汇总]', G.last, '权益', round(b.equity, 2), '最大回撤', round(b.max_dd, 5),
-          '费用', b.fees, '未平', {k: p.d*p.qty for k, p in b.positions.items()},
-          '在途', list(b.pending), '成交手数', dict(b.fills), '已实现含费用', dict(b.pnl),
-          '统计', dict(b.stats))
+    print('=' * 50)
+    print('  [交易汇总] %s | 权益%.2f 可用%.2f 最大回撤%.2f%% 费用%.2f | F1持仓%d 在途%d' %
+          (_stamp(G.last), b.equity, b.available, 100*b.max_dd, b.fees, len(b.positions), len(b.pending)))
+    for code, p in sorted(b.positions.items()):
+        print('    未平 %s %s%d手 | 成本%s 保护价%s' % (code, _side(p.d), p.qty, _fmt(p.avg), p.stop))
+    for ref in b.pending:
+        print('    在途 '+ref)
+    for (reason, layer, d), qty in sorted(b.fills.items()):
+        print('    %s %s %s | 成交%d手' %
+              (_side(d), _action(reason, layer), REASONS.get(reason, reason), qty))
+    for (product, d), pnl in sorted(b.pnl.items()):
+        print('    %s %s | 已实现含费用%+.2f' % (product, _side(d), pnl))
+    if b.stats:
+        print('    统计 | '+' '.join('%s%d' % item for item in sorted(b.stats.items())))
 
 
 def stop(ContextInfo):
+    if G.live:
+        G.watch.stopped = True
     _summary()
 

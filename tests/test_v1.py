@@ -1,6 +1,7 @@
 """不连接账户和行情服务。用与 PythonGO v2 同名的字段驱动真实策略回调。"""
 
 import contextlib
+import importlib
 import io
 import os
 import sys
@@ -39,7 +40,7 @@ base = SimpleNamespace(
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "futures"))
 with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
-    import F1 as f
+    f = importlib.import_module("20261221_futures_v1")
 
 T = datetime(2026, 7, 1, 10)
 M = timedelta(minutes=1)
@@ -63,7 +64,7 @@ def tick(stamp=T, price=1000, code=CODE, day=None, volume=10000, oi=20000, **fie
     return SimpleNamespace(**(values | fields))
 
 
-class Simulation(f.F1):
+class Simulation(f.V1):
     """手工控制成交、撤单的到达时间，只提供策略实际调用的方法。"""
 
     def __init__(self):
@@ -261,7 +262,7 @@ class StrategyTests(unittest.TestCase):
 
     def test_pythonlab_start_and_no_live_trading(self):
         with self.assertRaises(RuntimeError):
-            f.F1().on_start()
+            f.V1().submit(None)
         with self.assertRaises(RuntimeError):
             self.sim.on_start()
         calls = {}
@@ -502,3 +503,126 @@ class StrategyTests(unittest.TestCase):
         self.assertGreater(len(self.portfolio.markets["c2701"].series.history), 60)
         self.assertGreater(len(self.portfolio.activity), 0)
         self.sim.on_stop()
+
+
+class MonitorTests(unittest.TestCase):
+    """用固定北京时间和只读接口重放客户端事件。没有真实账号，也不启动后台线程。"""
+
+    def setUp(self):
+        self.now = T
+        self.messages = []
+        self.strategy = f.V1()
+        self.strategy.output = self.messages.append
+        self.strategy.params_map = f.Params(exchange="DCE", instrument_id=CODE, investor_id="")
+        self.strategy.get_investor_data = lambda index: SimpleNamespace(investor_id="12345678")
+        self.funds = SimpleNamespace(
+            investor="12345678",
+            account="A",
+            available=80000,
+            dynamic_rights=100000,
+            pre_balance=99000,
+            margin=20000,
+            frozen_margin=0,
+            position_profit=1000,
+        )
+        self.strategy.get_account_fund_data = lambda investor: self.funds
+        self.long = SimpleNamespace(position=3, close_available=2, open_avg_price=1000)
+        self.short = SimpleNamespace(position=1, close_available=1, open_avg_price=1050)
+        self.strategy.get_all_position = lambda simple: {
+            "12345678": {CODE: {"1": SimpleNamespace(long=self.long, short=self.short)}}
+        }
+        self.strategy.send_order = self.strategy.auto_close_position = self.strategy.cancel_order = (
+            self.fail
+        )
+        timer = SimpleNamespace(start=lambda: None, stop=lambda: None, add_job=lambda **kwargs: None)
+        utils = SimpleNamespace(
+            Scheduler=lambda: timer,
+            KLineGenerator=lambda **kw: SimpleNamespace(
+                push_history_data=lambda: None, tick_to_kline=lambda data: None
+            ),
+        )
+        for change in [
+            patch.object(f, "beijing_now", lambda: self.now),
+            patch.dict(sys.modules, {"pythongo.utils": utils}),
+        ]:
+            change.start()
+            self.addCleanup(change.stop)
+        self.strategy.on_start()
+        self.monitor = self.strategy.monitor
+
+    def test_client_never_trades_or_adopts_positions(self):
+        self.assertFalse(self.strategy.trading)
+        self.assertIn("V1管理0笔", " ".join(self.messages))
+        self.assertNotIn("12345678", " ".join(self.messages))
+        self.assertIn("多3手 投保1 可平2手", " ".join(self.messages))
+        self.assertIn("空1手 投保1 可平1手", " ".join(self.messages))
+        self.strategy.on_tick(tick(T, price=1020))
+        self.strategy.on_trade(SimpleNamespace())
+        self.assertIn("浮盈比例+2.00%", " ".join(self.messages))
+        self.assertFalse(self.strategy.portfolio.book.positions)
+        self.assertFalse(self.strategy.portfolio.book.pending)
+        self.strategy.on_stop()
+        self.assertTrue(self.monitor.stopped)
+        self.strategy.on_start()
+        self.assertIsNot(self.strategy.monitor, self.monitor)
+
+    def test_gap_alert_throttle_and_change(self):
+        self.messages.clear()
+        self.now += M
+        self.monitor.sample()
+        self.assertFalse(self.messages)
+        self.long.position = 4
+        self.now += M
+        self.monitor.sample()
+        self.assertIn("多4手", " ".join(self.messages))
+        self.messages.clear()
+        self.now += 5 * M
+        self.monitor.sample()
+        self.assertIn("1m有效 0/5", " ".join(self.messages))
+        self.strategy.on_stop()
+        self.messages.clear()
+        self.now += 5 * M
+        self.monitor.sample()
+        self.assertFalse(self.messages)
+
+    def test_failed_account_query_not_empty_and_retry(self):
+        self.messages.clear()
+        self.strategy.get_account_fund_data = lambda investor: None
+        self.now += M
+        self.monitor.sample()
+        self.assertIn("未核实", " ".join(self.messages))
+        self.assertNotIn("账户返回0笔", " ".join(self.messages))
+        self.strategy.get_account_fund_data = lambda investor: self.funds
+        self.now += M
+        self.monitor.sample()
+        self.assertIn("账户返回2笔", " ".join(self.messages))
+
+    def test_fallback_does_not_repair_coverage(self):
+        item = self.monitor.observations[CODE]
+        for i in range(1, 6):
+            stamp = T + i * M
+            bar = SimpleNamespace(
+                datetime=stamp,
+                open=1000,
+                high=1001,
+                low=999,
+                close=1000 + i,
+                volume=100,
+                open_interest=10000,
+            )
+            item.append(bar, stamp, history=True)
+        self.assertFalse(item.received)
+        self.assertEqual(item.display_price(T + 6 * M)[0], 1005)
+        self.assertIn("5m", item.display_price(T + 6 * M)[1])
+        item.latest_tick = (T + 6 * M, 1011)
+        self.assertEqual(item.display_price(T + 6 * M)[0], 1011)
+        self.assertIsNone(item.display_price(T + 10 * M)[0])
+        self.assertFalse(item.received)
+
+    def test_invalid_parameters(self):
+        self.strategy.on_stop()
+        self.strategy.params_map.instrument_id = "cMain"
+        with self.assertRaises(ValueError):
+            self.strategy.on_start()
+        with patch.dict(f.CONFIG, holdings_throttle_min=0), self.assertRaises(ValueError):
+            f.V1().on_start()
