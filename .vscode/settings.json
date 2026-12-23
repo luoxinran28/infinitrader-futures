@@ -3,6 +3,6 @@
     "files.eol": "\n",
     "python.testing.unittestEnabled": true,
     "python.testing.unittestArgs": ["-v", "-s", "tests"],
-    "python.analysis.extraPaths": ["./strategies/futures", "./pyStrategy"],
+    "python.analysis.extraPaths": ["./strategies/futures/20261221_v1", "./pyStrategy"],
     "search.exclude": {"**/.reference": true, "**/archive": true}
 }

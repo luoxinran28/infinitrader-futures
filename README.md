@@ -1,30 +1,47 @@
 # V1 · 无限易商品期货双向波段
 
-主文件为 [20261221_futures_v1.py](strategies/futures/20261221_futures_v1.py)，UTF-8 单文件，类名为 `V1`。同一份源码支持两种使用方式。先看 [Windows 虚拟机安装与加载步骤](docs/V1-setup.md)。
+V1 采用三个 UTF-8 文件，PythonGO 与 PythonLAB 共用同一份策略和参数。首次部署见 [Windows 安装与加载步骤](docs/V1-setup.md)。
 
-| 需求 | 复制到无限易工作目录的位置 | 启动方式 |
+| 仓库文件 | Windows 部署位置 | 用途 |
 | --- | --- | --- |
-| 跑六个月历史，检查委托、成交和风险 | `pyStrategy/20261221_futures_v1.py` | 在该目录执行 `python 20261221_futures_v1.py`，由 PythonLAB 模拟撮合 |
-| 在客户端查看行情、账户和持仓 | `pyStrategy/self_strategy/V1.py` | PythonGO 策略管理中加载 V1，只读观察，不提交交易指令 |
+| [configs_v1.py](strategies/futures/20261221_v1/configs_v1.py) | `pyStrategy/configs_v1.py` | 共用品种、日期、信号、预算及回测方案 |
+| [strategies_v1.py](strategies/futures/20261221_v1/strategies_v1.py) | `pyStrategy/self_strategy/V1.py` | 共享策略类、指标、模拟账本和只读观察 |
+| [reports_v1.py](strategies/futures/20261221_v1/reports_v1.py) | `pyStrategy/reports_v1.py` | 仅 PythonLAB 需要，负责启动回测、采集复盘数据和绘图 |
 
-客户端不接管账户，不会自动止损。回测只用模拟账本，不读当前交易账户。默认初始权益 100,000 元，评估 2026-06-22 至 2026-12-21 共六个月。尚无真实行情回测结论。
+客户端不接管账户，不会自动止损。回测只用模拟账本，不读当前交易账户。默认初始权益 1,000,000 元，评估 2026-06-22 至 2026-12-21 共六个月。PythonLAB 回测结束后自动生成离线交互报告。
 
 ## 在 Windows 上运行
 
 1. 按[官方指南](https://infinitrader.quantdo.com.cn/pythongo_v2/python_install)安装新版无限易、匹配位数的 Python 3.12 或以上版本和配套依赖。打开无限易的「量化 → PythonGO → 策略管理 → 文件夹」，从 `self_strategy` 返回上一级目录 `pyStrategy`，用 VS Code 打开这个目录。
 2. 使用 [QuantFair 模拟账户](https://quantfair.quantdo.com.cn/)在[个人中心](https://quantfair.quantdo.com.cn/user/dashboard)申请 AccessKey、AccessSecret，并在[积分兑换](https://quantfair.quantdo.com.cn/user/dashboard#points-redemption)开通回测数据。请在本机使用密钥，勿提交到 Git。
-3. 在 **`pyStrategy/20261221_futures_v1.py`** 新建 UTF-8 文件，粘贴策略全文并保存。确认同级有无限易自带的 `pythongo` 目录。回测由脚本启动，无需在客户端创建策略实例。
+3. 按上表放置三个文件，保留无限易自带的 `pythongo` 目录。仅用 PythonGO 时只需前两个文件，在策略管理中加载 V1。回测无需创建客户端实例。
 4. 在 VS Code 中选择已安装依赖的解释器，打开终端执行下面的命令。依次输入两项密钥，输入时终端不显示字符。也可预先设置进程环境变量 `QUANTFAIR_ACCESS_KEY` 和 `QUANTFAIR_ACCESS_SECRET`。
 
 ```powershell
-python 20261221_futures_v1.py
+python reports_v1.py
 ```
 
 5. 核对控制台的 `[V1启动]`、`[V1交易日]`、`[首仓测算]`。结束后查看 `[V1统计]`、`[V1分组]`、`[V1分段]` 和 `[V1汇总]`。无交易时先排查选月、预热、停板、价差和一手预算。**不要把缺数据时的零成交当成有效回测。**
+6. 默认浏览器会打开 `[V1报告]` 后的文件。每次回测独立保存到 `pyStrategy/backtest_reports/`，文件名含版本、方案和时间。报告可离线查看，直接复制 HTML 即可分享。报告包含模拟成交和参数，请自行决定分享范围。只读客户端不生成报告。
 
-[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)要求入口与 `pythongo` 同级，使用实际月份的 Tick。默认六个合约为大商所玉米、豆粕各 2609、2701、2705，另可在 `PRODUCTS` 打开螺纹钢。按[数据额度说明](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)，每合约每交易日计一次，首次免费额度为 1,000 次，已获取的同合约同交易日可复用。含预热的六个合约按每周五个工作日粗估约 940 次，实际以平台计数和账户余额为准。扩展到九个合约可能超过免费额度。
+[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)要求入口与 `pythongo` 同级，使用实际月份的 Tick。默认按下表配置 24 个实际月份，回测按昨日流动性及交割限制每品种选一个。按[数据额度说明](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)，请在启动前核对 QuantFair 剩余额度。含预热按 24 个合约、约 156 个工作日粗估约 3,750 合约日，实际取决于交易日、挂牌时间及已缓存数据。
+
+| 品种 | 交易所 | 回测候选月份 | 夜盘结束 | 每手每跳（元） |
+| --- | --- | --- | --- | --- |
+| 黄金 au | SHFE | 2608、2610、2612、2702、2704 | 次日 02:30 | 20 |
+| 天然橡胶 ru | SHFE | 2609、2701、2705 | 23:00 | 50 |
+| 铜 cu | SHFE | 2608 至 2702 逐月 | 次日 01:00 | 50 |
+| 铁矿石 i | DCE | 2609、2701、2705 | 23:00 | 50 |
+| 豆粕 m | DCE | 2609、2701、2705 | 23:00 | 10 |
+| 鸡蛋 jd | DCE | 2609、2701、2705 | 无夜盘 | 10 |
+
+合约规格和交易时段参考[东亚期货品种基础](https://www.eafutures.com/pzjc)。候选月份是研究配置，不能保证每月都有可用数据。初始资金 100 万元，首仓保证金上限 5 万元，单品种风险预算 3,000 元。保证金率统一假设 15%，黄金、铜可能因一手超预算而无成交。检查「首仓测算」和报告「品种对比」中的容量分布。PythonGO 读取所选账户的实际资金，配置不会改变账户余额。
 
 ## 研究参数与对照
+
+「买卖与转向」可按实际合约和交易月查看买入、卖出、小时方向和多空评分。报告的「资金曲线」可拖动日期联查权益、收益、当日盈亏与回撤。「品种对比」和「多空分析」按组合本金拆分贡献，并提供同一品种的换月行情基准。「信号分析」可筛选品种和方向，「交易明细」点击合约即可查看每笔成交。详见[复盘口径](docs/V1-backtest.md#离线交互报告)。
+
+批量跑对照组时可先在 PowerShell 中设置 `$env:V1_OPEN_REPORT = '0'`，保留报告并关闭自动打开。恢复默认使用 `Remove-Item Env:V1_OPEN_REPORT`。
 
 | 设置 | 默认行为 |
 | --- | --- |
@@ -39,7 +56,7 @@ python 20261221_futures_v1.py
 ```powershell
 foreach ($case in 'no_add', 'margin30', 'stress', 'base') {
     $env:V1_CASE = $case
-    python 20261221_futures_v1.py
+    python reports_v1.py
 }
 Remove-Item Env:V1_CASE
 ```
@@ -50,7 +67,7 @@ Remove-Item Env:V1_CASE
 
 ## 开发与验证
 
-旧版 [F1.py](strategies/futures/F1.py) 保留供对照。后续只改 V 系列主文件，同一版本部署在两处时需同步复制，客户端还要重载。
+旧版 [F1.py](strategies/futures/20261221_v1/F1.py) 保留供对照。只改策略时，替换 `self_strategy/V1.py` 一处即可。PythonGO 暂停后重载，PythonLAB 下次启动读取同一文件。只改报告时无需重载客户端。
 
 - [设计交接稿](docs/20261221-F1-commodity-futures.md)保留原文。[接口索引](docs/pythongo-v2.md)记录与本策略有关的手册章节。
 - [QMT 参考版](archive/qmt/)用于核对变更，不参与 V1 的导入、运行及测试。

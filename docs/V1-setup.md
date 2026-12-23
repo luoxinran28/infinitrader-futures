@@ -21,39 +21,55 @@ python -c "import sys; print(sys.executable, sys.version)"
 python -c "from pythongo.base import BaseStrategy; from pythongo.backtesting.engine import run; print('PythonLAB OK')"
 ```
 
-## A · 跑六个月历史
+## 部署文件
 
-把仓库的 `strategies/futures/20261221_futures_v1.py` 复制到 Windows 的 `pyStrategy`。它和 `pythongo` 文件夹同级。按[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)申请 QuantFair 密钥并兑换数据权限。在上一步打开的终端运行以下命令，提示时输入两项密钥，均不回显。
+将仓库 `strategies/futures/20261221_v1/` 下的三个文件按以下布局放置，仅将 `strategies_v1.py` 另存为 `V1.py`。请先备份 Windows 中自行修改过的参数。之前的单文件部署需要一次性更新，不能把新策略和旧配置混用。
 
-```powershell
-python .\20261221_futures_v1.py
+```text
+pyStrategy/
+├── pythongo/                  无限易自带
+├── configs_v1.py               共用配置
+├── self_strategy/
+│   └── V1.py                  两端共用的策略
+└── reports_v1.py               PythonLAB 入口和图表
 ```
 
-看到「V1启动」后会加载历史 Tick。默认从 2026-05-18 预热，2026-06-22 开始允许下单，2026-12-22 为排除的结束日。使用玉米、豆粕各三个实际月份，不使用主连。请先看[数据额度](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)。结果看终端的「交易日汇总」「V1分组」「V1分段」「V1汇总」。详见[口径说明](V1-backtest.md)。
+只用客户端可省略 `reports_v1.py`。配置、报告都放在 `self_strategy` 的上一级。若提示找不到 `configs_v1`，确认放入当前客户端使用的 `pyStrategy`，并核对 Windows 未隐藏额外的 `.txt` 后缀。
+
+## A · 跑六个月历史
+
+按[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)准备 QuantFair 密钥和数据权限。在 `pyStrategy` 终端执行下列命令。脚本直接导入 `self_strategy/V1.py`，不需要在客户端创建实例。
+
+```powershell
+python .\reports_v1.py
+```
+
+若仅使用 PythonLAB，也可把三份仓库源文件按原名放在 `pyStrategy` 根目录，执行 `python .\strategies_v1.py`。两端共用时请采用上面的目录布局，避免同时维护两份策略。
+
+看到「V1启动」后会加载历史 Tick。默认从 2026-05-18 预热，2026-06-22 开始允许下单，2026-12-22 为排除的结束日。初始模拟本金 100 万元，黄金、天然橡胶、铜、铁矿石、豆粕和鸡蛋共 24 个实际月份。详见[品种及月份](../README.md#在-windows-上运行)。请先看[数据额度](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)。结果看终端的「交易日汇总」「V1分组」「V1分段」「V1汇总」。详见[口径说明](V1-backtest.md)。
+
+回测正常返回且评估期有数据时，脚本在同级 `backtest_reports` 目录保存独立 HTML，并尝试用默认浏览器打开。未自动打开时，按终端 `[V1报告]` 输出的路径用 Edge 或 Chrome 打开。报告可断网查看，右上角支持打印当前页或另存为 PDF。脚本无需额外的绘图库。若目录不可写，终端保留原汇总并提示失败原因。
 
 ## B · 在窗口中加载只读 V1
 
-[PythonGO 加载器按文件名查找同名类](https://infinitrader.quantdo.com.cn/pythongo_v2/tutorial/how_it_works)。仓库文件名以数字开头，不能直接作为 Python 类名。部署到客户端时使用 `V1.py`，内容与仓库完全一致。可以手动另存为该名称，或从上面的 `pyStrategy` 目录执行以下命令。
-
-```powershell
-Copy-Item .\20261221_futures_v1.py .\self_strategy\V1.py
-```
+[PythonGO 加载器按文件名查找同名类](https://infinitrader.quantdo.com.cn/pythongo_v2/tutorial/how_it_works)。仓库源文件名为 `strategies_v1.py`，策略类名仍为 `V1`。部署到客户端时使用 `V1.py`，内容与仓库完全一致。只加载 `V1`，无需单独加载配置和报告。
 
 1. 按[官方操作入门](https://infinitrader.quantdo.com.cn/pythongo_v2/tutorial/quick_start)打开「策略管理」，双击 V1。显示「加载成功」后再次双击，创建名为 `V1观察` 的实例。
-2. 在「实时行情」复制仍在交易的合约代码，严格区分大小写。若终端有玉米和豆粕 2705 合约，可用下表举例。先用一组也可以。
+2. 在「实时行情」复制仍在交易的合约代码，严格区分大小写。下面是示例，启动前请确认各合约仍在交易。原观察实例若保存了玉米合约，必须同步修改交易所和合约两栏。
 
-| 参数 | 单合约 | 两个合约 |
+| 参数 | 单合约 | 六品种 |
 | --- | --- | --- |
-| 交易所代码 | `DCE` | `DCE;DCE` |
-| 实际月份合约 | `c2705` | `c2705;m2705` |
+| 交易所代码 | `DCE` | `SHFE;SHFE;SHFE;DCE;DCE;DCE` |
+| 实际月份合约 | `m2705` | `au2704;ru2705;cu2702;i2705;m2705;jd2705` |
 | 只读账号 | 留空取第一个登录账户 | 多账户时填写要观察的投资者账号 |
 
 3. 点击「修改」保存，再点运行。确认日志出现「V1只读」「只读预热」「账户信息」或具体的连接提示。每个订阅合约独立观察，不把客户端持仓归为策略持仓。客户端不会开仓、平仓、撤单或替你止损。
-4. 改代码后先暂停，更新 `self_strategy/V1.py`，选中策略点「重载」，再启动实例。只修改回测目录里的源码不会自动更新客户端的那份。
+4. 改代码后先暂停，更新 `self_strategy/V1.py`，选中策略点「重载」，再启动实例。只改参数时替换 `configs_v1.py`。Python 模块可能已缓存，改配置后建议重启客户端再加载。更新 `reports_v1.py` 只影响下一次回测。
 
 ## 如何看监测结果
 
-- 启动时每个合约默认向前取 25 个交易日的分钟线，每批最多 5 天。遇到空数据、重复批次或查询异常就停止向前查询，已有数据按时间去重。若仍提示“超过的允许的最大天数[5]”，先核对已重载新版 `self_strategy/V1.py`。设置 `monitor_history_days=0` 可关闭额外查询，仅用平台缓存和新行情。
+- 默认启动时先打印 `[V1预热] 每合约回溯25个交易日，每批最多5天`。如果仍报“超过的允许的最大天数[5]”且没有这行日志，请核对报错路径中的 `self_strategy/V1.py`，再到「策略管理」单击 V1，点「重载」后重新运行。仅暂停再运行可能仍使用旧代码。
+- 遇到空数据、重复批次或查询异常时，V1 停止向前查询该合约，保留已取得的分钟线并按时间去重。若看到「预热提示」后仍有「V1只读」和「账户信息」，说明观察已启动。将 `CONFIG` 中的 `monitor_history_days` 设为 `0` 可关闭额外查询，仅用平台缓存和新行情。
 - 查看每个合约的「只读预热」根数。不足 60 根完整小时线时可以观察账户，技术信号继续等待。历史补线不计作实时到达。观察池只提示指定合约的技术信号，不做回测中的昨日主力筛选和账户下单预算。
 - 每分钟检查一次账户，默认每 5 分钟输出一次，持仓变化、冻结保证金变化或收到委托和成交回调时额外刷新。只展示账户返回的持仓及其可平数。未订阅的合约不显示现价。快照或完整 5 分钟线仅供显示，缺失或过期会标记。独立定时器在预计交易时段报告缺口，遇节假日或取消夜盘须对照实际开市日历。
 - 修改 `holdings_throttle_min` 可调整间隔，`log_detail=True` 展开评分细节。监测依赖客户端持续运行，不支持关机托管。

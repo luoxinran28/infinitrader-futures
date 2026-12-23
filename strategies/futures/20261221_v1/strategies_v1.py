@@ -1,100 +1,29 @@
-"""V1 商品期货双向波段 · 无限易 PythonGO v2 单文件。
+"""V1 商品期货双向波段。部署为 pyStrategy/self_strategy/V1.py。
 
-历史回测：放入 pyStrategy，直接运行本文件，成交由 PythonLAB 回报。
-盘中观察：复制为 self_strategy/V1.py，在客户端加载，只读行情、资金和持仓。
-
-阅读顺序：参数 → Series 产生信号 → order_size 计算手数 → Position 管理退出
-→ Book 处理成交 → Portfolio 调度回测 → ClientMonitor 观察账户 → V1 对接平台。
+PythonGO 只读观察。PythonLAB 通过 pyStrategy/reports_v1.py 加载同一策略。
+单独跑回测时也可将三个源文件放在 pyStrategy 根目录，直接运行 strategies_v1.py。
 """
 
 import itertools
-import os
 from collections import Counter, deque, namedtuple
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
-from getpass import getpass
 from math import ceil, floor, isfinite
 
+from configs_v1 import (
+    CONFIG,
+    END,
+    MAX_HISTORY_DAYS_PER_QUERY,
+    OUT_OF_SAMPLE,
+    PRODUCTS,
+    REASONS,
+    START,
+    TERMS,
+    VERSION,
+    side,
+)
 from pythongo.base import BaseParams, BaseState, BaseStrategy, Field
-
-# 一、回测设置。交易日区间左闭右开，回放提前开始，只预热不交易。
-REPLAY_FROM = "2026-05-18"
-START = "2026-06-22"
-OUT_OF_SAMPLE = "2026-11-22"
-END = "2026-12-22"
-VERSION = "V1"
-
-
-@dataclass(frozen=True)
-class Product:
-    exchange: str
-    chain: str
-    night_end: str
-    multiplier: int
-    tick_size: float
-    months: tuple
-    spread_ticks: int = 2
-    minutes_left: int = 5
-    # 可按品种限制开加仓的收线时段，例如 ((2100, 2130), (900, 915))。退出不受影响。
-    blocked_windows: tuple = ()
-
-
-# 按日历事先列出候选月份，不能把期末主力回填到过去。增删行会改变数据额度。
-PRODUCTS = {
-    "c": Product("DCE", "grain", "2300", 10, 1, ("2609", "2701", "2705")),
-    "m": Product("DCE", "oilseed", "2300", 10, 1, ("2609", "2701", "2705")),
-    # "rb": Product("SHFE", "steel", "2300", 10, 1, ("2610", "2701", "2705")),
-}
-
-CONFIG = {
-    "capital": 100_000,
-    "holdings_throttle_min": 5,  # 客户端定时输出间隔。收到持仓或委托变化时立即刷新。
-    "log_detail": False,  # True 时额外输出每次小时更新的多空分数、斜率、ATR、ADX、ER。
-    # 研究假设。fee 为每手双边费用，slip_ticks 为每边风险预留和限价容忍度。
-    "margin": 0.15,
-    "fee": 4.0,
-    "slip_ticks": 1,
-    "max_lots": 50,
-    "min_oi": 10_000,
-    "min_volume": 5_000,
-    "exit_days": 35,
-    "limit_ticks": 3,
-    "quote_seconds": 10,
-    "order_seconds": 20,
-    # 趋势资格和评分。斜率、快慢线间距均以小时 ATR 为单位。
-    "warmup": 60,
-    "monitor_history_days": 25,  # 客户端每合约启动时的历史总天数，每次最多取 5 个交易日。
-    "period": 14,
-    "slope": 0.15,
-    "adx": 20,
-    "width": 0.10,
-    "flat_fast": 0.10,
-    "min_score": 65,
-    "min_gap": 15,
-    "pull_hours": 2,
-    "breakout": 20,
-    "reset": 5,
-    "weak": 5,
-    "stop_atr": 2.0,
-    "add_atr": 0.5,
-    "max_adds": 2,
-    # 以下均为当前权益占比。在途开仓同样占用预算。
-    "initial_margin": 0.05,
-    "product_margin": 0.30,
-    "portfolio_margin": 0.25,
-    "cash_reserve": 0.10,
-    "product_risk": 0.003,
-    "chain_risk": 0.01,
-    "portfolio_risk": 0.02,
-    "daily_loss": 0.015,
-    "halve_dd": 0.05,
-    "stop_dd": 0.08,
-}
-
-# 可用带日期的历史快照覆盖研究假设。键为 (交易日, 合约)，值为
-# (多保证金率, 空保证金率, 双边费用上界, 最迟退出日 YYYYMMDD, 单笔上限)。
-TERMS = {}
 
 Bar = namedtuple("Bar", "time open high low close volume oi")
 Trend = namedtuple("Trend", "time close slow atr s5 s10 adx er scores kinds turns")
@@ -105,24 +34,6 @@ Signal = namedtuple("Signal", "score code direction kind atr time")
 
 DIRECTIONS = (1, -1)
 MINUTE = timedelta(minutes=1)
-
-
-REASONS = {
-    "B": "突破",
-    "P": "回调恢复",
-    "SL": "初始止损",
-    "TS": "移动止损",
-    "RED": "转弱减仓",
-    "TF": "继续转弱",
-    "REV": "反向确认",
-    "RC": "合约期限",
-    "RF": "风险超限",
-    "EX": "异常退出",
-}
-
-
-def side(direction):
-    return "多" if direction > 0 else "空"
 
 
 def action(reason, layer):
@@ -306,7 +217,9 @@ class Series:
         self.minutes.append(bar)
         self.index += 1
         night_session = bar.time.hour >= 21 or bar.time.hour < 8
-        key = (trading_day or bar.time.date(), night_session, (i - 1) // 60)
+        # 客户端补线不提供交易日，跨午夜的夜盘统一归到 21:00 所在的自然日。
+        session_date = bar.time.date() - timedelta(days=1) if bar.time.hour < 8 else bar.time.date()
+        key = (trading_day or session_date, night_session, (i - 1) // 60)
         if key != self.bucket_key:
             if self.bucket and self.bucket_key[:2] == key[:2] and len(self.bucket) != 60:
                 self.valid = False
@@ -542,6 +455,7 @@ class Book:
         self.positions, self.pending, self.cooldown = {}, {}, {}
         self.new_fills = set()
         self.stats, self.fills = Counter(), Counter()
+        self.executions = []
         self.realized = Counter()
         self.cash = self.equity = self.base = CONFIG["capital"]
         self.peak = self.equity
@@ -674,6 +588,25 @@ class Book:
         self.fills[request.reason, request.layer, direction] += qty
         request.done += qty
         self.realized[spec.product, direction] += pnl
+        self.executions.append(
+            {
+                "time": stamp.isoformat(" ", timespec="seconds"),
+                "code": spec.code,
+                "product": spec.product,
+                "side": side(direction),
+                "action": action(request.reason, request.layer),
+                "order_side": "买入" if (direction > 0) == request.opening else "卖出",
+                "reason": REASONS[request.reason],
+                "qty": qty,
+                "price": price,
+                "fee": fee,
+                "net": pnl,
+                "left": position.qty,
+                "ref": request.ref,
+                "score": request.score,
+                "atr": request.atr,
+            }
+        )
         print(
             f"【{action(request.reason, request.layer)}成交】{stamp:%Y%m%d %H:%M:%S} "
             f"{spec.code} {side(direction)} {qty}手@{price} 费用{fee:.2f} | "
@@ -923,6 +856,7 @@ class Portfolio:
         self.entry_notes = {}
         self.last_pool = None
         self.last_summary_day = None
+        self.report = None  # 仅 PythonLAB 入口注入报告，客户端不导入画图模块。
 
     def change_day(self, day):
         previous = {
@@ -931,6 +865,9 @@ class Portfolio:
         if self.day and self.day >= START.replace("-", ""):
             self.daily_summary()
         self.main = previous_leaders(previous, day)
+        # 当日主力的自身前收。换月时不能用旧主力价格作分母。
+        if self.report is not None:
+            self.report.begin_day(self)
         self.entry_notes.clear()
         print(
             f"[选品结果] {day} | 上一交易日{self.day or '无'} | 白名单{len(PRODUCTS)}个，入池{len(self.main)}个"
@@ -979,6 +916,9 @@ class Portfolio:
             return
         self.last_summary_day = self.day
         book = self.book
+        if self.report is not None and START.replace("-", "") <= self.day < END.replace("-", ""):
+            self.report.record(self)
+        book.executions.clear()
         print(
             f"[交易日汇总] {self.day} 权益{book.equity:.2f} 可用{book.available:.2f} "
             f"当日变动{book.equity - book.base:+.2f} 保证金{book.margin:.2f} | "
@@ -1035,6 +975,14 @@ class Portfolio:
                 continue
             series = market.series
             series.append(bar, self.day)
+            if (
+                active
+                and self.report is not None
+                and series.history
+                and series.history[-1].time == bar.time
+            ):
+                # 仅读取刚收完的小时线，决不为画图额外调用会消费事件的 signal()。
+                self.report.record_hour(self.day, code, series.history[-1], series.hour)
             spec = market.spec
             position = book.positions.get(code)
             if position:
@@ -1316,6 +1264,11 @@ class ClientMonitor:
         codes = self.strategy.params_map.instrument_id.split(";")
         if len(exchanges) != len(codes) or len(set(codes)) != len(codes):
             raise ValueError("交易所与合约须用英文分号逐项对应，合约不可重复")
+        days = CONFIG["monitor_history_days"]
+        if days > 0:
+            self.write(f"[V1预热] 每合约回溯{days}个交易日，每批最多{MAX_HISTORY_DAYS_PER_QUERY}天")
+        else:
+            self.write("[V1预热] 已关闭额外历史查询，仅使用平台缓存和新行情")
         for exchange, code in zip(exchanges, codes):
             settings = PRODUCTS.get(code[:-4])
             if (
@@ -1325,7 +1278,7 @@ class ClientMonitor:
                 or not 1 <= int(code[-2:]) <= 12
             ):
                 raise ValueError(
-                    f"请填写白名单内实际月份合约，例如 DCE 和 c2705，收到 {exchange} {code}"
+                    f"请填写白名单内实际月份合约，例如 DCE 和 m2705，收到 {exchange} {code}"
                 )
             item = self.observations[code] = Observation(settings)
             # 在父类订阅实时行情前预热。回调只更新指标，不回放历史交易指令。
@@ -1356,7 +1309,7 @@ class ClientMonitor:
             origin = None
             beijing = timezone(timedelta(hours=8))
             while days > 0:
-                count = min(days, 5)
+                count = min(days, MAX_HISTORY_DAYS_PER_QUERY)
                 rows = center.get_kline_data_by_day(
                     exchange=exchange,
                     instrument_id=code,
@@ -1550,7 +1503,7 @@ class ClientMonitor:
         self.coverage(stamp)
 
 
-# 八、同一份代码提供两个入口。只有 main() 内创建的 PythonLAB 实例允许模拟报单。
+# 八、同一份代码提供两个入口。只有 run_backtest() 内创建的 PythonLAB 实例允许模拟报单。
 class Params(BaseParams):
     exchange: str = Field(default="", title="交易所代码")
     instrument_id: str = Field(default="", title="实际月份合约")
@@ -1843,74 +1796,9 @@ class V1(BaseStrategy):
         self.portfolio.book.stats["报撤单错误"] += 1
 
 
-# 对照组每次用全新的回测进程，避免沿用上一轮引擎的资金、订单和数据状态。
-SCENARIOS = {
-    "base": {},
-    "no_add": {"max_adds": 0},
-    "margin30": {"portfolio_margin": 0.30},
-    "stress": {"margin": 0.20, "fee": 8.0, "slip_ticks": 2},
-}
-
-
-def main():
-    from pythongo.backtesting.engine import run
-    from pythongo.backtesting.models import Config
-
-    scenario = os.getenv("V1_CASE", "base")
-    if scenario not in SCENARIOS:
-        raise ValueError(f"V1_CASE 请选择 {list(SCENARIOS)}")
-    CONFIG.update(SCENARIOS[scenario])
-    print(
-        "[V1方案]",
-        scenario,
-        "加仓次数/组合保证金上限/保证金率/双边费",
-        CONFIG["max_adds"],
-        CONFIG["portfolio_margin"],
-        CONFIG["margin"],
-        CONFIG["fee"],
-    )
-    dates = [date.fromisoformat(value) for value in (REPLAY_FROM, START, OUT_OF_SAMPLE, END)]
-    if not dates[0] <= dates[1] < dates[2] < dates[3]:
-        raise ValueError("请检查预热、回测、样本外和结束日期的顺序")
-    universe = contracts()
-    if not universe or len(universe) != sum(len(position.months) for position in PRODUCTS.values()):
-        raise ValueError("候选月份为空或重复")
-    for code in universe:
-        contract_spec(code, START.replace("-", ""), 0, 0)
-    params = Params(
-        exchange=";".join(PRODUCTS[position].exchange for position in universe.values()),
-        instrument_id=";".join(universe),
-    )
-    print("[V1启动]", REPLAY_FROM, "预热，交易区间", START, END, "不含结束日", params.instrument_id)
-    print(
-        f"[仓位限制] 首仓{CONFIG['initial_margin']:.1%} 单品种{CONFIG['product_margin']:.1%} "
-        f"组合{CONFIG['portfolio_margin']:.1%} 最多加仓{CONFIG['max_adds']}次"
-    )
-    access_key = os.getenv("QUANTFAIR_ACCESS_KEY") or getpass("QuantFair AccessKey: ")
-    secret = os.getenv("QUANTFAIR_ACCESS_SECRET") or getpass("QuantFair AccessSecret: ")
-    if not access_key.strip() or not secret.strip():
-        raise ValueError("需要 QuantFair 回测密钥")
-    config = Config(
-        access_key=access_key.strip(),
-        access_secret=secret.strip(),
-        margin_rate=CONFIG["margin"],
-        fee_rate=0.0,
-        fee_extra=CONFIG["fee"] / 2,
-        save_order_details=False,
-        show_progress=False,
-    )
-    strategy = V1()
-    strategy.backtest_enabled = True
-    run(
-        config=config,
-        strategy_cls=strategy,
-        strategy_params=params,
-        start_date=REPLAY_FROM,
-        end_date=END,
-        initial_capital=CONFIG["capital"],
-    )
-    strategy.finish()
-
-
 if __name__ == "__main__":
-    main()
+    import sys
+
+    from reports_v1 import run_backtest
+
+    run_backtest(sys.modules[__name__])

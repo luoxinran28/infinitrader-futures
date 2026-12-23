@@ -3,8 +3,12 @@
 import contextlib
 import importlib
 import io
+import json
 import os
+import runpy
+import shutil
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,13 +42,14 @@ base = SimpleNamespace(
     BaseStrategy=StrategyStub,
     Field=lambda default, title: default,
 )
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "futures"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "futures" / "20261221_v1"))
+reporting = importlib.import_module("reports_v1")
 with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
-    f = importlib.import_module("20261221_futures_v1")
+    f = importlib.import_module("strategies_v1")
 
 T = datetime(2026, 7, 1, 10)
 M = timedelta(minutes=1)
-CODE = "c2609"
+CODE = "m2609"
 
 
 def tick(stamp=T, price=1000, code=CODE, day=None, volume=10000, oi=20000, **fields):
@@ -70,6 +75,7 @@ class Simulation(f.V1):
     def __init__(self):
         super().__init__()
         self.backtest_enabled = True
+        self.portfolio.report = reporting.BacktestReport()
         self.on_start()
         self.orders = []
         self.cancels = []
@@ -107,6 +113,11 @@ class StrategyTests(unittest.TestCase):
         self.config = patch.dict(f.CONFIG)
         self.config.start()
         self.addCleanup(self.config.stop)
+        self.reset_simulation()
+
+    def reset_simulation(self, capital=None):
+        if capital is not None:
+            f.CONFIG["capital"] = capital
         self.sim = Simulation()
         self.portfolio = self.sim.portfolio
         self.b = self.portfolio.book
@@ -124,6 +135,7 @@ class StrategyTests(unittest.TestCase):
         return position
 
     def test_budget_and_pyramid(self):
+        self.reset_simulation(100_000)  # 保留小账户的预算边界。
         f = self.f
         f.CONFIG["slip_ticks"] = 0
         for d in (1, -1):
@@ -170,19 +182,19 @@ class StrategyTests(unittest.TestCase):
 
     def test_daily_loss_and_drawdown(self):
         b = self.b
-        b.equity = 98500
+        b.equity = 985000
         b.update_risk()
         self.assertEqual(b.factor, 0)
-        b.equity = 99999
+        b.equity = 999990
         b.update_risk()
         self.assertEqual(b.factor, 0)
-        b.base = b.equity = 95000
+        b.base = b.equity = 950000
         b.paused = False
         b.update_risk()
         self.assertEqual(b.factor, 0.5)
-        b.equity = 91999
+        b.equity = 919990
         b.update_risk()
-        b.equity, b.paused = 100000, False
+        b.equity, b.paused = 1_000_000, False
         b.update_risk()
         self.assertEqual(b.factor, 0)
 
@@ -232,6 +244,7 @@ class StrategyTests(unittest.TestCase):
         self.assertIsNone(x.signal(CODE))
 
     def test_margin_hike_keeps_exit_active(self):
+        self.reset_simulation(100_000)  # 保留小账户的预算边界。
         b = self.b
         p = b.positions[CODE] = self.position(price=1000)
         p.spec = self.s._replace(long=0.95)
@@ -274,13 +287,53 @@ class StrategyTests(unittest.TestCase):
             patch.dict(sys.modules, modules),
             patch.dict(os.environ, QUANTFAIR_ACCESS_KEY="test", QUANTFAIR_ACCESS_SECRET="example"),
         ):
-            f.main()
+            reporting.run_backtest(f)
         self.assertTrue(calls["strategy_cls"].backtest_enabled)
-        self.assertEqual(calls["initial_capital"], 100000)
-        self.assertEqual((calls["start_date"], calls["end_date"]), (f.REPLAY_FROM, f.END))
+        self.assertEqual(calls["initial_capital"], 1_000_000)
+        self.assertEqual((calls["start_date"], calls["end_date"]), (reporting.REPLAY_FROM, f.END))
         params = calls["strategy_params"]
-        self.assertEqual(params.exchange.split(";"), ["DCE"] * 6)
+        self.assertEqual(params.exchange.split(";"), ["SHFE"] * 15 + ["DCE"] * 9)
         self.assertEqual(params.instrument_id.split(";"), list(f.contracts()))
+
+    def test_six_products_and_million_budget(self):
+        self.assertEqual(self.b.equity, 1_000_000)
+        expected = {
+            "au": (1000, 0.02),
+            "ru": (10, 5),
+            "cu": (5, 10),
+            "i": (100, 0.5),
+            "m": (10, 1),
+            "jd": (10, 1),
+        }
+        self.assertEqual(set(f.PRODUCTS), set(expected))
+        self.assertEqual(set(reporting.PRODUCT_NAMES), set(expected))
+        for p, (mult, step) in expected.items():
+            spec = f.contract_spec(p + f.PRODUCTS[p].months[0], "20260701", 1, 200000)
+            self.assertEqual((spec.mult, spec.tick), (mult, step))
+            for direction in (1, -1):
+                b = f.Book()
+                order = b.request(spec, direction, 1, 1000, "B", 0, step * 2, T)
+                b.fill(order, 1, 1000, 2, T)
+                exit_order = b.request(spec, direction, 1, 1000, "TS", None, 0, T)
+                b.fill(exit_order, 1, 1000 + direction * step, 2, T)
+                self.assertAlmostEqual(b.cash, 1_000_000 + mult * step - 4)
+        for direction in (1, -1):
+            spec = f.contract_spec("au2612", "20260701", 1, 2000)
+            self.assertEqual(f.order_size(spec, direction, 700, 1, self.b.budget(spec)), (0, "保证金"))
+
+    def test_midnight_client_hours_and_night_ends(self):
+        start = T.replace(hour=21)
+        for p, length in {"au": 330, "cu": 240, "ru": 120, "i": 120, "m": 120, "jd": 0}.items():
+            series = f.Series(f.PRODUCTS[p].night_end)
+            for i in range(1, 332):
+                series.append(f.Bar(start + i * M, 100, 101, 99, 100, 10, 1000))
+            self.assertEqual(len(series.history), length // 60, p)
+            self.assertIsNone(f._slot(start + (length + 1) * M, series.night))
+            if length:
+                self.assertEqual(f.session_start(start + length * M, series.night), start)
+            if length >= 180:
+                self.assertEqual(series.history[2].time, start + 180 * M)
+        self.assertTrue(f._slot(start + 301 * M, "0230")[2])
 
     def test_session_anchors_night_and_tail(self):
         self.assertEqual(f._slot(T, "2300"), (60, 15, False))
@@ -302,11 +355,11 @@ class StrategyTests(unittest.TestCase):
     def test_previous_day_only_and_no_spliced_months(self):
         yesterday = T.replace(hour=14, minute=59) - timedelta(days=1)
         self.sim.on_tick(tick(yesterday, price=1010))
-        self.sim.on_tick(tick(yesterday, price=1000, code="c2701"))
-        self.sim.on_tick(tick(T, price=1500, code="c2701", oi=500000))
-        self.assertEqual(self.portfolio.main, {"c": CODE})
+        self.sim.on_tick(tick(yesterday, price=1000, code="m2701"))
+        self.sim.on_tick(tick(T, price=1500, code="m2701", oi=500000))
+        self.assertEqual(self.portfolio.main, {"m": CODE})
         self.assertEqual(self.portfolio.markets[CODE].series.minutes[-1].close, 1010)
-        self.assertEqual(self.portfolio.markets["c2701"].series.minutes[-1].close, 1000)
+        self.assertEqual(self.portfolio.markets["m2701"].series.minutes[-1].close, 1000)
         self.assertFalse(self.sim.orders)
         self.assertFalse(
             f.previous_leaders({CODE: f.Snapshot(50000, 1000000, 20000, yesterday)}, "20260801")
@@ -342,11 +395,21 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(sim.orders[-1][1]["volume"], 5)
             sim.fill(5, 5, 1000)
             self.assertFalse(book.positions)
-            self.assertEqual(book.cooldown["c"], T)
+            self.assertEqual(book.cooldown["m"], T)
             book.attribution.mark(book, "20260701")
             self.assertAlmostEqual(
-                sum(row.net for row in book.attribution.rows.values()), book.cash - 100000
+                sum(row.net for row in book.attribution.rows.values()), book.cash - 1_000_000
             )
+            sim.finish()
+            data = sim.portfolio.report.data("base")
+            (trade,) = data["trades"]
+            self.assertEqual([e["left"] for e in trade["fills"]], [3, 5, 6, 5, 0])
+            opening, closing = ("买入", "卖出") if direction > 0 else ("卖出", "买入")
+            self.assertEqual([e["order_side"] for e in trade["fills"]], [opening] * 3 + [closing] * 2)
+            self.assertAlmostEqual(trade["net"], book.equity - 1_000_000)
+            self.assertAlmostEqual(trade["fees"], book.fees)
+            self.assertEqual(trade["side"], f.side(direction))
+            self.assertAlmostEqual(data["days"][0]["net"]["m" + f.side(direction)], trade["net"])
             single = self.position(direction)
             single.review(hour, bars)
             self.assertIsNone(single.target)
@@ -366,6 +429,156 @@ class StrategyTests(unittest.TestCase):
         self.sim.fill(1, 1, 1000, "2")
         self.assertEqual(self.b.positions[CODE].batches, [2])
         self.assertFalse(self.b.pending)
+        self.sim.finish()
+        report = self.portfolio.report.data("base")
+        self.assertEqual(len(report["trades"][0]["fills"]), 2)
+        self.assertEqual(report["days"][0]["holdings"][0]["qty"], 2)
+        self.assertEqual(report["days"][0]["net"]["m多"], -4)
+        self.assertIn("期末仍有持仓", "".join(report["warnings"]))
+
+    def test_report_roll_uses_same_contract_and_ignores_missing_close(self):
+        end = T.replace(hour=15)
+        for i, (old, new) in enumerate([(1000, 1600), (1010, 1500), (1030, 1470)]):
+            stamp = end + timedelta(days=i)
+            self.sim.on_tick(tick(stamp, old, CODE, oi=30000 if i == 0 else 10000))
+            self.sim.on_tick(tick(stamp, new, "m2701", oi=20000))
+        self.sim.on_tick(tick(T + timedelta(days=5), 1400, "m2701"))
+        self.sim.finish()
+        days = self.portfolio.report.days
+        self.assertEqual(days[0]["market"], {})
+        self.assertAlmostEqual(days[1]["market"]["m"], 0.01)
+        self.assertEqual(days[2]["leaders"]["m"], "m2701")
+        self.assertAlmostEqual(days[2]["market"]["m"], -0.02)
+        self.assertEqual(days[3]["market"], {})
+
+    def test_report_turns_neutral_and_reselection(self):
+        report = self.portfolio.report
+        self.sim.on_tick(tick())
+        self.portfolio.main = {"m": CODE}
+        report.begin_day(self.portfolio)
+        for i, d in enumerate((1, 1, 0, 1, -1, 0, 1)):
+            stamp = T + i * 60 * M
+            hour = SimpleNamespace(time=stamp, kinds={d: "B"} if d else {}, scores={1: 71, -1: 30})
+            bar = SimpleNamespace(time=stamp, close=1000 + i)
+            report.record_hour("20260701", CODE, bar, hour)
+            report.record_hour("20260701", "m2701", bar, hour)
+        self.assertEqual(
+            [(e["prior"], e["side"], e["price"]) for e in report.turns],
+            [(None, "多", 1000), ("多", "空", 1004), ("空", "多", 1006)],
+        )
+        self.assertEqual(report.turns[-1]["long"], 71)
+        self.assertFalse(report.fills)
+        self.portfolio.main.clear()
+        report.begin_day(self.portfolio)
+        self.portfolio.main = {"m": CODE}
+        report.begin_day(self.portfolio)
+        hour.kinds = {-1: "P"}
+        report.record_hour("20260702", CODE, bar, hour)
+        self.assertIsNone(report.turns[-1]["prior"])
+
+    def test_shared_windows_layout_without_report_in_client(self):
+        src = Path(f.__file__).parent
+        modules = {
+            "pythongo": SimpleNamespace(),
+            "pythongo.base": base,
+            "reports_v1": None,
+            "pythongo.backtesting.engine": SimpleNamespace(run=Mock()),
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(sys.modules, modules),
+            patch.object(sys, "path", [folder, *sys.path]),
+            patch.dict(
+                os.environ,
+                QUANTFAIR_ACCESS_KEY="fake",
+                QUANTFAIR_ACCESS_SECRET="fake",
+                V1_OPEN_REPORT="0",
+                V1_CASE="base",
+            ),
+        ):
+            root = Path(folder)
+            (root / "self_strategy").mkdir()
+            shutil.copy(src / "configs_v1.py", root)
+            shutil.copy(f.__file__, root / "self_strategy/V1.py")
+            sys.modules.pop("configs_v1")
+            client = importlib.import_module("self_strategy.V1")
+            self.assertIsNone(client.V1().portfolio.report)
+            self.assertFalse(client.V1().backtest_enabled)
+            self.assertEqual(Path(sys.modules["configs_v1"].__file__).parent, root)
+            shutil.copy(src / "reports_v1.py", root)
+            runpy.run_path(str(root / "reports_v1.py"), run_name="__main__")
+            engine = modules["pythongo.backtesting.engine"].run
+            lab = engine.call_args.kwargs["strategy_cls"]
+            self.assertIsInstance(lab, client.V1)
+            self.assertTrue(lab.backtest_enabled)
+            self.assertIsNotNone(lab.portfolio.report)
+            self.assertFalse((root / "backtest_reports").exists())
+
+    def test_report_trading_day_floating_and_end_boundary(self):
+        for direction in (1, -1):
+            sim = Simulation()
+            stamp = T.replace(hour=21)
+            sim.on_tick(tick(stamp, day="20260702"))
+            order = sim.portfolio.book.request(self.s, direction, 1, 1000, "P", 0, 4, stamp)
+            sim.submit(order)
+            sim.fill(1, 1, 1000)
+            sim.on_tick(tick(stamp + M, 1000 + direction * 5, day="20260702"))
+            sim.on_tick(tick(datetime.fromisoformat(f.END).replace(hour=10), 950))
+            sim.finish()
+            sim.finish()
+            data = sim.portfolio.report.data("base")
+            (row,) = data["days"]
+            self.assertEqual(row["day"], "20260702")
+            self.assertEqual(row["net"], {"m" + f.side(direction): 48})
+            self.assertEqual(row["equity"], 1000048)
+            self.assertEqual(row["holdings"][0]["floating"], 50)
+            self.assertEqual(data["trades"][0]["fills"][0]["day"], row["day"])
+            self.assertAlmostEqual(data["maxDD"], 2 / 1_000_000)
+
+    def test_report_main_writes_once_no_credentials_or_warmup(self):
+        def replay(strategy_cls, **kwargs):
+            strategy_cls.on_start()
+            strategy_cls.on_tick(tick(datetime(2026, 5, 19, 10)))
+            strategy_cls.on_tick(tick())
+            strategy_cls.on_stop()
+
+        modules = {
+            "pythongo.backtesting.engine": SimpleNamespace(run=replay),
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(reporting, "__file__", str(Path(folder) / "V1.py")),
+            patch.dict(sys.modules, modules),
+            patch.dict(
+                os.environ,
+                QUANTFAIR_ACCESS_KEY="fake_key",
+                QUANTFAIR_ACCESS_SECRET="fake_secret",
+                V1_OPEN_REPORT="1",
+                V1_CASE="no_add",
+            ),
+            patch("webbrowser.open") as browser,
+        ):
+            reporting.run_backtest(f)
+            (report,) = (Path(folder) / "backtest_reports").glob("V1_no_add_*.html")
+            browser.assert_called_once_with(report.resolve().as_uri())
+            html = report.read_text(encoding="utf-8")
+            self.assertNotIn("fake_key", html)
+            self.assertNotIn("fake_secret", html)
+            data = json.loads(html.split('id="report-data">')[1].split("</script>")[0])
+            self.assertEqual([d["day"] for d in data["days"]], ["20260701"])
+            self.assertIsNone(data["sharpe"])
+            self.assertIn("没有成交", "".join(data["warnings"]))
+            self.assertEqual(data["settings"]["max_adds"], 0)
+            self.assertNotIn(
+                "</script><script>bad", reporting.report_html({"data": "</script><script>bad"})
+            )
+            browser.reset_mock()
+            os.environ["V1_OPEN_REPORT"] = "0"
+            reporting.run_backtest(f)
+            browser.assert_not_called()
+            self.assertEqual(len(list(report.parent.glob("*.html"))), 2)
 
     def test_stop_preempts_pending_add_and_limit_down(self):
         self.sim.on_tick(tick())
@@ -406,6 +619,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual([item.qty for item in self.b.pending.values()], [10, 2])
 
     def test_trading_day_reprice_and_delivery(self):
+        self.reset_simulation(100_000)  # 保留小账户的预算边界。
         self.sim.on_tick(tick())
         position = self.b.positions[CODE] = self.position(layers=(3,), price=1000)
         position.trail(1010, 4)
@@ -443,28 +657,31 @@ class StrategyTests(unittest.TestCase):
             sim.fill(1, 1, price + direction * 2)
             self.assertEqual(sim.portfolio.book.positions[CODE].qty, 1)
             sim.on_stop()
+            self.assertTrue(sim.portfolio.report.hours)
+            self.assertEqual(sim.portfolio.report.turns[-1]["side"], f.side(direction))
 
     def test_ranking_reserves_funds_before_next_quotes(self):
+        self.reset_simulation(100_000)  # 保留小账户的预算边界。
         f.CONFIG["portfolio_margin"] = 0.016
-        for code in (CODE, "m2609"):
+        for code in (CODE, "jd2609"):
             self.sim.on_tick(tick(T.replace(hour=9, minute=20, second=59), price=1002, code=code))
             market = self.portfolio.markets[code]
-            self.portfolio.main[code[0]] = code
+            self.portfolio.main[code[:-4]] = code
             series = market.series
             for j in range(20):
                 series.append(
                     f.Bar(T.replace(hour=9) + (j + 1) * M, 1000, 1000, 1000, 1000, 100, 10000),
                     "20260701",
                 )
-            score = 90 if code == "m2609" else 70
+            score = 90 if code == "jd2609" else 70
             series.hour = f.Trend(T - 60 * M, 1000, 999, 2, 1, 1, 30, 1, {1: score}, {1: "B"}, {})
             series.valid = True
         self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002))
         self.assertFalse(self.sim.orders)
         (order,) = self.b.pending.values()
-        self.assertEqual(order.spec.code, "m2609")
+        self.assertEqual(order.spec.code, "jd2609")
         self.assertEqual(self.b.stats["保证金"], 1)
-        self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002, code="m2609"))
+        self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002, code="jd2609"))
         self.assertEqual(self.sim.orders[0][1]["volume"], 1)
 
     def test_no_add_no_overpriced_entry_and_rejection(self):
@@ -483,24 +700,24 @@ class StrategyTests(unittest.TestCase):
 
     def test_six_calendar_months_synthetic_ticks(self):
         """跨整个默认区间，用人工工作日和报价检查换月、预热与期末记账，不测收益。"""
-        day = datetime.fromisoformat(f.REPLAY_FROM)
+        day = datetime.fromisoformat(reporting.REPLAY_FROM)
         leaders = set()
         while day < datetime.fromisoformat(f.END):
             if day.weekday() < 5:
                 month = "2609" if day.month < 7 else "2701" if day.month < 11 else "2705"
-                code = "c" + month
+                code = "m" + month
                 for minute in range(60):
                     price = 1000 + day.day + minute // 10
                     stamp = day.replace(hour=9, minute=minute, second=59)
                     self.sim.on_tick(tick(stamp, price, code, volume=minute * 100 + 100))
                 self.sim.on_tick(tick(day.replace(hour=15), price, code, volume=20000))
-                if "c" in self.portfolio.main:
-                    leaders.add(self.portfolio.main["c"])
+                if "m" in self.portfolio.main:
+                    leaders.add(self.portfolio.main["m"])
             day += timedelta(days=1)
-        self.assertEqual(leaders, {CODE, "c2701", "c2705"})
+        self.assertEqual(leaders, {CODE, "m2701", "m2705"})
         self.assertEqual(self.portfolio.day, "20261221")
         self.assertEqual(set(self.b.attribution.windows), {"样本内", "样本外"})
-        self.assertGreater(len(self.portfolio.markets["c2701"].series.history), 60)
+        self.assertGreater(len(self.portfolio.markets["m2701"].series.history), 60)
         self.assertGreater(len(self.portfolio.activity), 0)
         self.sim.on_stop()
 
@@ -629,6 +846,24 @@ class MonitorTests(unittest.TestCase):
         self.assertIn("V1只读", " ".join(self.messages))
         self.assertFalse(self.strategy.trading)
 
+    def test_first_history_query_rejected_still_loads_cache_and_account(self):
+        def generator(callback, **kwargs):
+            cached = SimpleNamespace(**self.minute_row(T))
+            return SimpleNamespace(push_history_data=lambda: callback(cached))
+
+        request = Mock(side_effect=Exception("查询的天数太多，超过的允许的最大天数[5]"))
+        with patch.object(sys.modules["pythongo.utils"], "KLineGenerator", generator):
+            item = self.restart_with_history(request)
+        request.assert_called_once_with(
+            exchange="DCE", instrument_id=CODE, day_count=-5, origin=None, style="M1", simply=False
+        )
+        self.assertEqual(item.series.minutes[-1].time, T)
+        self.assertFalse(item.received)
+        self.assertIn("[V1预热] 每合约回溯25个交易日，每批最多5天", self.messages)
+        self.assertIn("最大天数[5]", " ".join(self.messages))
+        self.assertIn("账户信息", " ".join(self.messages))
+        self.assertFalse(self.strategy.trading)
+
     def test_history_stops_at_repeated_page_or_empty_or_disabled(self):
         for days, rows, expected in [(25, [self.minute_row(T)], 2), (25, [], 1), (0, [], 0)]:
             query = Mock(return_value=rows)
@@ -704,9 +939,23 @@ class MonitorTests(unittest.TestCase):
         self.assertIsNone(item.display_price(T + 10 * M)[0])
         self.assertFalse(item.received)
 
+    def test_six_product_monitor_and_removed_product(self):
+        self.strategy.on_stop()
+        params = self.strategy.params_map
+        params.exchange = "SHFE;SHFE;SHFE;DCE;DCE;DCE"
+        params.instrument_id = "au2704;ru2705;cu2702;i2705;m2705;jd2705"
+        with patch.dict(f.CONFIG, monitor_history_days=0):
+            self.strategy.on_start()
+        self.assertEqual(list(self.strategy.monitor.observations), params.instrument_id.split(";"))
+        self.assertFalse(self.strategy.trading)
+        self.strategy.on_stop()
+        params.exchange, params.instrument_id = "DCE", "c2705"
+        with self.assertRaises(ValueError):
+            self.strategy.on_start()
+
     def test_invalid_parameters(self):
         self.strategy.on_stop()
-        self.strategy.params_map.instrument_id = "cMain"
+        self.strategy.params_map.instrument_id = "mMain"
         with self.assertRaises(ValueError):
             self.strategy.on_start()
         with patch.dict(f.CONFIG, holdings_throttle_min=0), self.assertRaises(ValueError):

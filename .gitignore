@@ -14,3 +14,4 @@ __pycache__/
 .reference/
 instance_files/
 pythongo/
+backtest_reports/
