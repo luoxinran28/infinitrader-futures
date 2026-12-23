@@ -64,7 +64,7 @@ CONFIG = {
     "order_seconds": 20,
     # 趋势资格和评分。斜率、快慢线间距均以小时 ATR 为单位。
     "warmup": 60,
-    "monitor_history_days": 25,  # 启动客户端时每个合约请求一次完整分钟历史，避免默认条数不足。
+    "monitor_history_days": 25,  # 客户端每合约启动时的历史总天数，每次最多取 5 个交易日。
     "period": 14,
     "slope": 0.15,
     "adx": 20,
@@ -1333,37 +1333,59 @@ class ClientMonitor:
                 exchange=exchange, instrument_id=code, callback=partial(self.on_bar, code)
             )
             self.warmup(item, exchange, code)
-            item.generator.push_history_data()  # 初始化平台自己的生产器，重叠时间由 Observation 去重。
+            try:
+                item.generator.push_history_data()  # 与额外预热重叠的时间由 Observation 去重。
+            except Exception as exc:  # noqa: BLE001 - 平台历史接口可能直接抛出 Exception
+                self.write(f"[预热提示] {code} 平台历史加载失败，请核对后续实时分钟线。{exc}")
             self.write(
                 f"[只读预热] {code} 已获得{len(item.series.history)}根完整60m，至少需{CONFIG['warmup']}根"
             )
         self.loading = False
 
     def warmup(self, item, exchange, code):
-        """常规历史缓存可能不足 60 个小时。仅在客户端启动时额外请求一次，不在定时器中轮询。"""
+        """仅启动时向前分批取 M1。先合并再按时间正序喂入，保留失败前已取到的批次。"""
         days = CONFIG["monitor_history_days"]
         if days <= 0:
             return
+        bars = {}
         try:
             from pythongo.classdef import KLineData
             from pythongo.core import MarketCenter
 
-            rows = MarketCenter().get_kline_data_by_day(
-                exchange=exchange, instrument_id=code, day_count=-days, style="M1", simply=False
-            )
-            now = beijing_now()
-            for row in sorted(rows or [], key=lambda row: row["datetime"]):
-                item.append(KLineData(row), now, history=True)
-        except (
-            ImportError,
-            RuntimeError,
-            OSError,
-            KeyError,
-            ValueError,
-            TypeError,
-            AttributeError,
-        ) as exc:
-            self.write(f"[预热提示] {code} 完整历史不可用，继续用平台缓存和新到分钟线预热。{exc}")
+            center = MarketCenter()
+            origin = None
+            beijing = timezone(timedelta(hours=8))
+            while days > 0:
+                count = min(days, 5)
+                rows = center.get_kline_data_by_day(
+                    exchange=exchange,
+                    instrument_id=code,
+                    day_count=-count,
+                    origin=origin,
+                    style="M1",
+                    simply=False,
+                )
+                if not rows:
+                    break
+                page = [KLineData(row) for row in rows]
+                first = min(bar.datetime for bar in page)
+                # PythonGO 时间为北京时间，origin 为毫秒，不能依赖系统时区。
+                before = int(first.replace(tzinfo=beijing).timestamp() * 1000) - 1
+                if origin is not None and before >= origin:
+                    self.write(f"[预热提示] {code} 未取得更早的分钟线，停止向前查询。")
+                    break
+                for bar in page:
+                    bars.setdefault(bar.datetime, bar)
+                origin = before
+                days -= count
+        except Exception as exc:  # noqa: BLE001 - MarketCenter 的 HTTP 错误为普通 Exception
+            self.write(f"[预热提示] {code} 历史查询中断，保留已有数据并继续预热。{exc}")
+        now = beijing_now()
+        try:
+            for stamp in sorted(bars):
+                item.append(bars[stamp], now, history=True)
+        except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            self.write(f"[预热提示] {code} 历史分钟线解析失败，继续用平台缓存和新行情预热。{exc}")
 
     def start(self):
         self.write("[V1只读] 仅观察指定合约和账户，未启用下单、撤单或自动止损。")

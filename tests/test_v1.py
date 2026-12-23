@@ -9,7 +9,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class StrategyStub:
@@ -549,6 +549,91 @@ class MonitorTests(unittest.TestCase):
             self.addCleanup(change.stop)
         self.strategy.on_start()
         self.monitor = self.strategy.monitor
+
+    def restart_with_history(self, query, days=25):
+        self.strategy.on_stop()
+        self.messages.clear()
+        center = SimpleNamespace(get_kline_data_by_day=query)
+        modules = {
+            "pythongo.core": SimpleNamespace(MarketCenter=lambda: center),
+            "pythongo.classdef": SimpleNamespace(KLineData=lambda row: SimpleNamespace(**row)),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(f.CONFIG, monitor_history_days=days):
+            self.strategy.on_start()
+        return self.strategy.monitor.observations[CODE]
+
+    @staticmethod
+    def minute_row(stamp):
+        return {
+            "datetime": stamp,
+            "open": 1000,
+            "high": 1001,
+            "low": 999,
+            "close": 1000,
+            "volume": 100,
+            "open_interest": 10000,
+        }
+
+    def test_history_pages_reverse_order_overlap_and_partial_batch(self):
+        calls = []
+        pages = [range(21), range(20, 41), range(40, 60)]
+
+        def query(**kwargs):
+            calls.append((kwargs["day_count"], kwargs["origin"]))
+            return [self.minute_row(T - i * M) for i in pages[len(calls) - 1]]
+
+        item = self.restart_with_history(query, days=12)
+        utc = datetime.fromisoformat("2026-07-01T02:00:00+00:00")
+        before = int(utc.timestamp() * 1000) - 1
+        self.assertEqual(calls, [(-5, None), (-5, before - 1200000), (-2, before - 2400000)])
+        self.assertEqual(item.series.index, 60)
+        self.assertEqual(item.series.history[-1].time, T)
+        self.assertIsNone(item.series.hour)
+        self.assertFalse(item.received)
+
+    def test_history_complete_hours_across_five_batches(self):
+        # 合成 25 个工作日，每天只提供 3 个完整日盘小时。
+        sessions = [T - timedelta(days=i) for i in range(1, 40)]
+        sessions = [t for t in sessions if t.weekday() < 5][:25]
+        pages = []
+        for start in range(0, 25, 5):
+            pages.append(
+                [
+                    self.minute_row(day + i * M)
+                    for day in sessions[start : start + 5]
+                    for i in [*range(-59, 16), *range(31, 91), *range(211, 256)]
+                ]
+            )
+        query = Mock(side_effect=pages)
+        item = self.restart_with_history(query)
+        self.assertEqual([call.kwargs["day_count"] for call in query.call_args_list], [-5] * 5)
+        self.assertEqual(len(item.series.history), 75)
+        self.assertEqual(item.series.hour.time, sessions[0] + 255 * M)
+        self.assertFalse(item.received)
+
+    def test_history_http_error_keeps_partial_data_and_second_contract(self):
+        calls = []
+        self.strategy.params_map.exchange = "DCE;DCE"
+        self.strategy.params_map.instrument_id = CODE + ";m2705"
+
+        def query(instrument_id, day_count, **kwargs):
+            calls.append((instrument_id, day_count))
+            if len(calls) == 1:
+                return [self.minute_row(T)]
+            raise Exception("查询的天数太多，超过的允许的最大天数[5]")  # noqa: TRY002 - 复现平台异常
+
+        item = self.restart_with_history(query)
+        self.assertEqual(calls, [(CODE, -5), (CODE, -5), ("m2705", -5)])
+        self.assertEqual(item.series.index, 1)
+        self.assertIn("预热提示", " ".join(self.messages))
+        self.assertIn("V1只读", " ".join(self.messages))
+        self.assertFalse(self.strategy.trading)
+
+    def test_history_stops_at_repeated_page_or_empty_or_disabled(self):
+        for days, rows, expected in [(25, [self.minute_row(T)], 2), (25, [], 1), (0, [], 0)]:
+            query = Mock(return_value=rows)
+            self.restart_with_history(query, days)
+            self.assertEqual(query.call_count, expected)
 
     def test_client_never_trades_or_adopts_positions(self):
         self.assertFalse(self.strategy.trading)
