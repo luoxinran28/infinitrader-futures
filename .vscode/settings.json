@@ -1,0 +1,8 @@
+{
+    "files.encoding": "utf8",
+    "files.eol": "\n",
+    "python.testing.unittestEnabled": true,
+    "python.testing.unittestArgs": ["-v", "-s", "tests"],
+    "python.analysis.extraPaths": ["./strategies/futures", "./pyStrategy"],
+    "search.exclude": {"**/.reference": true, "**/archive": true}
+}
