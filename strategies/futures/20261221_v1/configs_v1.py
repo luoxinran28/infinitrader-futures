@@ -45,7 +45,7 @@ PRODUCTS = {
 
 # CONFIG 是策略参数字典。reports_v1.py 还会从中选取费率等字段构造引擎的 Config 对象。
 CONFIG = {
-    "capital": 1_000_000,  # 回测初始本金（元），不影响客户端账户。
+    "capital": 3_000_000,  # 回测初始本金（元），不影响客户端账户。
     "holdings_throttle_min": 5,  # 客户端定时输出间隔。收到持仓或委托变化时立即刷新。
     "log_detail": False,  # True 时额外输出小时方向分、多空分数、斜率、ATR、ADX、ER。
     # 交易成本、选月和报单限制。
