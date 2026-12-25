@@ -1,5 +1,7 @@
 # V1 商品期货双向波段策略
 
+> 本文面向开发和回测排查，保留源码调用、运行入口与数据加载细节。只看交易规则请读 [V1 策略说明（基金经理版）](V1-strategy-guide.md)。
+
 ## 一分钟讲清楚
 
 > 我们做的是商品期货趋势跟踪，上涨时做多，下跌时做空。先用小时线判断趋势，再等分钟收盘价突破近期高低点，或确认回调结束后入场。看对了才逐次少量加仓，看错了按保护价退出，趋势转弱时先停加、再视情况减仓或清仓。
@@ -57,14 +59,14 @@
 
 ## 代码怎样执行这些规则
 
-1. [配置文件](../strategies/futures/20261221_v1/configs_v1.py)列出候选月份和风控参数。回测每天用上一交易日尾盘的流动性选合约，各月份独立积累历史行情。
+1. [配置文件](../strategies/futures/20261221_v1/configs_v1.py)列出候选月份和风控参数。回测每天在合格月份中仅选上一交易日尾盘累计成交量最大的合约，各月份独立积累历史行情。
 2. [策略文件](../strategies/futures/20261221_v1/strategies_v1.py)把逐笔行情合成分钟线和小时线。每小时更新趋势，每分钟检查入场和转弱减仓条件，每笔有效行情都检查保护价。
 3. [报告入口](../strategies/futures/20261221_v1/reports_v1.py)启动回测并生成报告。策略收到成交回报才更新模拟仓位，复盘时可在交易明细中对照原因和实际成交手数。
 
 <details>
 <summary>附录 · 源码导读与部署说明（开发时展开）</summary>
 
-打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1173) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
+打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1186) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
 
 | 运行方式 | 谁先执行 | 谁创建实例 | 谁送入行情 | 结果 |
 | --- | --- | --- | --- | --- |
@@ -125,7 +127,7 @@ if __name__ == "__main__":
     run_backtest(import_module("self_strategy.V1"))
 ```
 
-这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1100)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
+这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1113)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
 
 1. 读取方案，校验日期。调用策略模块的 `contracts()` 展开候选月份，构造交易所和合约一一对应的 `Params`。
 2. 创建引擎的 `Config`。用 `strategy = module.V1()` 创建策略，此时默认仍为只读。
@@ -144,7 +146,7 @@ if __name__ == "__main__":
 | 创建实例 | [V1.__init__](../strategies/futures/20261221_v1/strategies_v1.py#L1514) | 创建参数、组合和账本，默认 `backtest_enabled = False`，没有报告记录器 |
 | 点击运行 | [V1.on_start](../strategies/futures/20261221_v1/strategies_v1.py#L1530) | 创建 `ClientMonitor`，先预热，再调用父类启动方法，保持只读并启动账户采样 |
 | 收到行情 | [V1.on_tick](../strategies/futures/20261221_v1/strategies_v1.py#L1561) | 转交给观察器后立即 `return`，不进入组合报单流程 |
-| 分钟收线 | [ClientMonitor.on_bar](../strategies/futures/20261221_v1/strategies_v1.py#L1371) | 更新指标。仅对符合条件的新实时分钟判断并打印观察提示 |
+| 分钟收线 | [ClientMonitor.on_bar](../strategies/futures/20261221_v1/strategies_v1.py#L1371) | 更新指标。每品种每分钟只对当日累计成交量最大的订阅合约判断并打印观察提示 |
 | 点击暂停 | [V1.on_stop](../strategies/futures/20261221_v1/strategies_v1.py#L1548) | 停止观察器及定时器，调用父类停止方法 |
 
 所以客户端只需加载配置和策略。即使磁盘上没有 `reports_v1.py`，只读流程也能运行。客户端显示的资金来自登录账户。修改 `CONFIG["capital"]` 只影响模拟本金，不会修改账户余额。
@@ -206,6 +208,7 @@ python -m unittest discover -s tests -v
 
 - `[V1缓存目录]` 显示实际目录。只有交易所、年月、合约名和日期都匹配的非空文件才复用。零字节文件会停止回测，非空文件的内容由 SDK 解析，程序无法保证文件完整。
 - `[V1查询]` 列出缺文件的连续日期段。休市或未挂牌日期可能一直没有文件，重复运行仍可能查询这些空档。区间数不等于扣次。只使用有权使用的数据。
+- `[V1重试]` 表示查询请求过期，程序只重试当前日期段一次。若再次过期，请同步 Windows 系统时间、检查网络后重跑，已有缓存仍可复用。
 - `[V1下载]` 表示准备下载缺失的文件。若缺失日期返回无下载链接的错误（如 NO_AVAILABLE_ORDER），本轮停止，不生成缺失该段的报告。
 - 适配依赖当前 PythonLAB 内部的 Engine.handle_tick_file、BacktestingFrame.tick、load_ticks 和 market_center.get_tick_data。升级 SDK 后先检查缓存路径与查询日志。临时替换的引擎类在退出时恢复，同一进程内不要并发启动多个回测。
 
@@ -213,7 +216,7 @@ python -m unittest discover -s tests -v
 
 原引擎在启动时把所有候选合约的全部 Tick 保存在 play_ticks，再合并排序。此时策略还没收到第一笔行情，提前释放指标无法解决这里的内存峰值。
 
-1. [local_first](../strategies/futures/20261221_v1/reports_v1.py#L1014) 在本次运行中临时替换引擎和回放循环。订阅时检查缓存、补下载、按自然日登记文件路径。
+1. [local_first](../strategies/futures/20261221_v1/reports_v1.py#L1028) 在本次运行中临时替换引擎和回放循环。订阅时检查缓存、补下载、按自然日登记文件路径。
 2. 看到 `[V1逐日回放] 1/150` 表示开始处理第一个有文件的自然日，分母为本次有文件的日期数。daily_ticks 只解析当天各合约的文件，按时间稳定排序。相同时间保留订阅和文件顺序。
 3. DailyFrame.tick 依次更新最新报价、运行定时任务并推送行情。只有交易日变化时才结算前一交易日，最后补结算一次。夜盘跨午夜保留持仓、委托、资金和指标，不重新预热。
 4. ticks.clear() 在加载下一天前释放当天列表对 Tick 的引用。各合约最新报价、文件索引、策略状态和报告记录继续保留。运行时可能保留已分配内存供复用，任务管理器里的进程占用不一定每天回落。

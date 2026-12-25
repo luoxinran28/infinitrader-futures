@@ -155,6 +155,26 @@ class CacheTests(unittest.TestCase):
             [("2026-05-29", "2026-05-30"), ("2026-05-31", "2026-06-01"), ("2026-06-02", "2026-06-03")],
         )
 
+    def test_expired_request_retries_only_current_gap(self):
+        self.cache("20260529")
+        query = self.remote.get_tick_data
+        query.side_effect = [
+            [],
+            Exception('{"code":"REQUEST_EXPIRED"}'),
+            [{"date": "2026-05-30", "url": "test"}],
+        ]
+        self.assertEqual([row["date"] for row in self.rows()], ["2026-05-29", "2026-05-30"])
+        self.assertEqual(query.call_args_list[1], query.call_args_list[2])
+
+    def test_request_errors_stop(self):
+        for code, calls in (("REQUEST_EXPIRED", 2), ("NO_AVAILABLE_ORDER", 1)):
+            query = self.remote.get_tick_data
+            query.reset_mock()
+            query.side_effect = Exception(json.dumps({"code": code}))
+            with self.assertRaisesRegex(Exception, code):
+                self.rows()
+            self.assertEqual(query.call_count, calls)
+
     def test_empty_cache_stops_before_request(self):
         self.cache("20260530", "")
         with self.assertRaisesRegex(ValueError, "cu2609_20260530"):
@@ -492,11 +512,24 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(market.series.minutes[-1].volume, 45)
         self.assertEqual(market.bar.volume, 25)
 
+    def test_volume_leader_per_product_and_ties(self):
+        stamp = T.replace(hour=14, minute=55)
+        high = f.Snapshot(10000, 100000, 20001, stamp)
+        low = f.Snapshot(50000, 900000, 20000, stamp)
+        candidates = {CODE: low, "m2701": high, "jd2609": low}
+        for group in (candidates, dict(reversed(candidates.items()))):
+            self.assertEqual(f.previous_leaders(group, "20260702"), {"m": "m2701", "jd": "jd2609"})
+        high.volume = low.volume
+        self.assertEqual(f.previous_leaders(candidates, "20260702")["m"], CODE)
+        high.volume += 1
+        high.stamp -= M
+        self.assertEqual(f.previous_leaders(candidates, "20260702")["m"], CODE)
+
     def test_previous_day_only_and_no_spliced_months(self):
         yesterday = T.replace(hour=14, minute=59) - timedelta(days=1)
         self.sim.on_tick(tick(yesterday, price=1010))
         self.sim.on_tick(tick(yesterday, price=1000, code="m2701"))
-        self.sim.on_tick(tick(T, price=1500, code="m2701", oi=500000))
+        self.sim.on_tick(tick(T, price=1500, code="m2701", oi=500000, volume=999999))
         self.assertEqual(self.portfolio.main, {"m": CODE})
         self.assertEqual(self.portfolio.markets[CODE].series.minutes[-1].close, 1010)
         self.assertEqual(self.portfolio.markets["m2701"].series.minutes[-1].close, 1000)
@@ -1029,6 +1062,26 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(self.monitor.stopped)
         self.strategy.on_start()
         self.assertIsNot(self.strategy.monitor, self.monitor)
+
+    def test_client_volume_leader_fixed_for_minute_and_reset_at_night(self):
+        self.strategy.params_map.exchange = "DCE;DCE"
+        self.strategy.params_map.instrument_id = CODE + ";m2701"
+        self.restart_with_history(None, days=0)
+        monitor = self.strategy.monitor
+        monitor.on_tick(tick(T - M, volume=10000, oi=90000))
+        monitor.on_tick(tick(T - M, code="m2701", volume=11000))
+        monitor.on_bar("m2701", SimpleNamespace(**self.minute_row(T)))
+        monitor.on_tick(tick(T, volume=12000))
+        monitor.on_bar(CODE, SimpleNamespace(**self.minute_row(T)))
+        self.now += M
+        for code in ("m2701", CODE):
+            monitor.on_bar(code, SimpleNamespace(**self.minute_row(self.now)))
+        self.now = T.replace(hour=21, minute=1)
+        monitor.on_tick(tick(self.now - M, code="m2701", day="20260702", volume=10))
+        monitor.on_tick(tick(T, volume=99999))
+        monitor.on_bar("m2701", SimpleNamespace(**self.minute_row(self.now)))
+        notes = [line.split()[2] for line in self.messages if line.startswith("[观察池]")]
+        self.assertEqual(notes, ["m2701", CODE, "m2701"])
 
     def test_gap_alert_throttle_and_change(self):
         self.messages.clear()

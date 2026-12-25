@@ -766,6 +766,10 @@ class Snapshot:
     volume: int
     stamp: datetime
 
+    def rank(self, code):
+        # 成交量相同才比较持仓量、成交额和代码，避免结果依赖到达顺序。
+        return self.volume, self.oi, self.turnover, code
+
 
 def previous_leaders(snapshots, day):
     """当天的任何 Tick 都不能参与选主力。只比较上一交易日收盘附近仍有数据的候选。"""
@@ -780,7 +784,7 @@ def previous_leaders(snapshots, day):
             or snap.turnover <= 0
         ):
             continue
-        rank = (snap.oi, snap.turnover, code)
+        rank = snap.rank(code)
         leaders[spec.product] = max(leaders.get(spec.product, rank), rank)
     return {product: rank[-1] for product, rank in leaders.items()}
 
@@ -881,7 +885,7 @@ class Portfolio:
             count = sum(c[:-4] == product for c in previous)
             print(
                 f"  [合约信息] {code} | 收到{count}/{len(settings.months)}个月份 "
-                f"持仓量{snap.oi:.0f} 成交量{snap.volume:.0f} | 乘数{settings.multiplier} 最小价位{settings.tick_size}"
+                f"昨日成交量{snap.volume:.0f} 持仓量{snap.oi:.0f} | 乘数{settings.multiplier} 最小价位{settings.tick_size}"
             )
         if day >= START.replace("-", ""):
             for product in PRODUCTS.keys() - self.main.keys():
@@ -978,6 +982,7 @@ class Portfolio:
             if (
                 active
                 and self.report is not None
+                and (code == self.main.get(market.spec.product) or code in book.positions)
                 and series.history
                 and series.history[-1].time == bar.time
             ):
@@ -1251,6 +1256,8 @@ class ClientMonitor:
         self.interval = CONFIG["holdings_throttle_min"]
         self.start_time = closed_minute(beijing_now())
         self.observations = {}
+        self.volume_leaders = {}
+        self.minute_leaders = {}
         self.investor = strategy.params_map.investor_id.strip()
         self.scheduler = None
         self.loading = True
@@ -1363,6 +1370,19 @@ class ClientMonitor:
         if not item or self.stopped:
             return
         if valid_price(tick.last_price) and tick.volume > 0:
+            code = tick.instrument_id
+            product = code[:-4]
+            day = str(tick.trading_day).replace("-", "")
+            if not (len(day) == 8 and day.isdigit()):
+                return
+            # Tick.volume 是交易日累计值。夜盘按交易日重置，跨自然日不重置。
+            snap = Snapshot(tick.open_interest or 0, tick.turnover or 0, tick.volume, tick.datetime)
+            leader = self.volume_leaders.get(product)
+            if leader and day < leader[0]:
+                return
+            candidate = (day, snap.rank(code))
+            if not leader or candidate > leader:
+                self.volume_leaders[product] = candidate
             item.latest_tick = (tick.datetime, tick.last_price)
         item.generator.tick_to_kline(tick)
         if not self.scheduler and closed_minute(tick.datetime) != self.last_check:
@@ -1377,6 +1397,19 @@ class ClientMonitor:
             return
         item.append(kline, now, self.loading)
         if self.loading or kline.datetime != closed_minute(now) or kline.datetime not in item.received:
+            return
+        # 各月份收线回调可能交错。同一分钟首次收线时固定一个合约。
+        product = code[:-4]
+        leader = self.volume_leaders.get(product)
+        if not leader:
+            return
+        choice = self.minute_leaders.get(product)
+        if not choice or choice[0] != kline.datetime:
+            winner = leader[1][-1]
+            if not choice or choice[1] != winner:
+                self.observations[winner].last_status = None
+            self.minute_leaders[product] = (kline.datetime, winner)
+        if code != self.minute_leaders[product][1]:
             return
         series = item.series
         signal = series.signal(code)
@@ -1400,6 +1433,9 @@ class ClientMonitor:
             if not expected:
                 continue
             missing = [t.strftime("%H:%M") for t in expected if t not in item.received]
+            leader = self.volume_leaders.get(code[:-4])
+            if not missing and leader and leader[1][-1] != code:
+                continue
             label = "行情警报" if missing else "行情监测"
             message = f"[{label}] {code} 1m有效 {len(expected) - len(missing)}/{len(expected)}"
             if missing:

@@ -94,7 +94,7 @@ CONFIG = {
 # (多保证金率, 空保证金率, 双边费用上界, 最迟退出日 YYYYMMDD, 单笔上限)。
 TERMS = {}
 
-# 下列文字用于展示，触发条件见 docs/V1-code-guide.md。
+# 下列文字用于展示，触发条件见 docs/V1-strategy-guide.md。
 REASONS = {
     "B": "突破",
     "P": "回调恢复",

@@ -994,12 +994,25 @@ class LocalFirstMarket:
                 yield {"date": left.isoformat()}
                 continue
             print(f"[V1查询] {instrument_id} {left} 至 {right}（不含结束日）")
-            rows = self.market.get_tick_data(
-                exchange=exchange,
-                instrument_id=instrument_id,
-                start_date=left.isoformat(),
-                end_date=right.isoformat(),
-            )
+            # SDK 用普通 Exception 返回错误。仅在签名过期时重新请求当前缺口一次。
+            for attempt in range(2):
+                try:
+                    rows = self.market.get_tick_data(
+                        exchange=exchange,
+                        instrument_id=instrument_id,
+                        start_date=left.isoformat(),
+                        end_date=right.isoformat(),
+                    )
+                    break
+                except Exception as exc:
+                    if '"REQUEST_EXPIRED"' not in str(exc):
+                        raise
+                    if attempt:
+                        raise RuntimeError(
+                            f"{instrument_id} {left} 至 {right} 请求再次过期（REQUEST_EXPIRED），"
+                            "请同步 Windows 系统时间并检查网络后重跑"
+                        ) from exc
+                    print(f"[V1重试] {instrument_id} {left} 至 {right} 请求过期，重新查询")
             for row in sorted(rows, key=lambda r: r["date"]):
                 if not left <= date.fromisoformat(row["date"]) < right:
                     raise ValueError(f"Tick 返回日期超出请求区间 {instrument_id} {row['date']}")
