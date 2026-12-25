@@ -356,6 +356,52 @@ class StrategyTests(unittest.TestCase):
         b.update_risk()
         self.assertEqual(b.factor, 0)
 
+    def test_signed_score_boundaries(self):
+        self.assertEqual(f._score_direction(0), 0)
+        for d in (1, -1):
+            for value, expected in ((74.99, 0), (75, 0), (75.01, d), (100, d)):
+                self.assertEqual(f._score_direction(d * value), expected)
+            # 横盘后第一根跳动，慢斜率未达标，其他分项仍可产生方向。
+            rows = [f.Bar(T + i * 60 * M, 100, 101, 99, 100, 100, i + 1) for i in range(59)]
+            self.assertIsNone(f.trend(rows))
+            self.assertIsNone(f.trend(rows + [rows[-1]._replace(oi=0)]))
+            px = 100 + 3 * d
+            rows.append(f.Bar(T + 59 * 60 * M, px, px + 1, px - 1, px, 50, 60))
+            hour = f.trend(rows)
+            self.assertLess(abs(hour.s10), f.CONFIG["slope"])
+            self.assertEqual(hour.scores, {d: 60, -d: 0})
+            self.assertEqual(hour.direction_score, d * 80)
+            self.assertEqual(hour.kinds, {d: "B"})
+            with patch.dict(f.CONFIG, min_score=80):
+                self.assertFalse(f.trend(rows).kinds)
+            # 放量只改变单侧排序分。持仓量不增长时方向净分从 60 降至 50。
+            rows[-1] = rows[-1]._replace(volume=150)
+            self.assertEqual(f.trend(rows).scores, {d: 75, -d: 15})
+            self.assertEqual(f.trend(rows).direction_score, hour.direction_score)
+            rows[-1] = rows[-1]._replace(oi=59)
+            self.assertAlmostEqual(f.trend(rows).direction_score, d * 50 * 100 / 75)
+            self.assertFalse(f.trend(rows).kinds)
+
+    def test_score_without_hour_alignment_still_needs_minute_breakout(self):
+        for d in (1, -1):
+            rows = []
+            for i, step in enumerate([0] * 50 + [2] * 3 + [0] * 6 + [6]):
+                px = 100 + d * step
+                rows.append(f.Bar(T - (60 - i) * 60 * M, px, px + 1, px - 1, px, 100, i + 1))
+            hour = f.trend(rows)
+            self.assertEqual(sum(b.close for b in rows[-5:]) / 5, hour.slow)
+            self.assertEqual(hour.kinds, {d: "B"})
+            series = f.Series("2300")
+            series.hour, series.valid = hour, True
+            start = T.replace(hour=9)
+            for i in range(1, 22):
+                series.append(f.Bar(start + i * M, 100, 101, 99, 100, 100, 60))
+            self.assertIsNone(series.signal(CODE))
+            px = 100 + 2 * d
+            series.append(f.Bar(start + 22 * M, px, px, px, px, 100, 60))
+            signal = series.signal(CODE)
+            self.assertEqual((signal.direction, signal.kind, signal.score), (d, "B", 75))
+
     def test_hour_mirror_and_dedup(self):
         f = self.f
         for d in (1, -1):
@@ -363,12 +409,15 @@ class StrategyTests(unittest.TestCase):
             def bar(i, price):
                 return f.Bar(T + i * M, price, price + 1, price - 1, price, 100, i + 2)
 
-            h = f.trend([bar(i, 100 + d * i) for i in range(60)])
+            rows = [bar(i, 100 + d * i) for i in range(60)]
+            h = f.trend(rows)
             self.assertEqual(h.scores[d], 75)
+            self.assertAlmostEqual(h.direction_score, d * 65 * 100 / 75)
             self.assertEqual(h.kinds, {d: "B"})
             self.assertAlmostEqual(h.adx, 100)
             flat = f.trend([bar(i, 100) for i in range(60)])
             self.assertFalse(flat.kinds)
+            self.assertEqual(flat.direction_score, 0)
             x = f.Series("2300")
             for i in range(15):
                 x.append(bar(i + 1, 100))
@@ -376,7 +425,8 @@ class StrategyTests(unittest.TestCase):
                 x.append(bar(i + 31, 100))
             x.hour, x.valid = h, True
             x.append(bar(51, 100 + 2 * d))
-            self.assertEqual(x.signal(CODE).direction, d)
+            signal = x.signal(CODE)
+            self.assertEqual((signal.direction, signal.score), (d, 75))
             self.assertIsNone(x.signal(CODE))
             x.append(bar(52, 100 + 4 * d))
             self.assertIsNone(x.signal(CODE))
@@ -392,7 +442,7 @@ class StrategyTests(unittest.TestCase):
         for j in range(31, 50):
             x.append(f.Bar(T + j * M, 100, 100, 100, 100, 10, 10))
         x.valid = True
-        x.hour = f.Trend(T, 100, 99, 4, 0.2, 0.2, 30, 1, {1: 90}, {1: "B"}, {})
+        x.hour = f.Trend(T, 100, 99, 4, 0.2, 0.2, 30, 1, {1: 90, -1: 15}, {1: "B"}, {}, 100)
         for j in range(50, 58):
             px = 51 + j
             x.append(f.Bar(T + j * M, px, px, px, px, 10, 10))
@@ -427,6 +477,8 @@ class StrategyTests(unittest.TestCase):
                 h = f.trend(rows)
                 if h and h.kinds.get(d) == "P":
                     events.append(h.turns[d])
+                    if len(events) == 2:
+                        self.assertEqual(h.direction_score, 100 * d)
             self.assertEqual(len(events), 2)
             self.assertEqual(events[0], events[1])
             self.assertEqual(h.kinds.get(d), "B")
@@ -551,7 +603,7 @@ class StrategyTests(unittest.TestCase):
                 book.positions[CODE].stop = 1000 + direction * (5, 10, 10)[layer]
             position = book.positions[CODE]
             self.assertEqual(position.batches, [3, 2, 1])
-            hour = f.Trend(T, 1000, 1000, 4, -direction, direction, 20, 0, {}, {}, {})
+            hour = f.Trend(T, 1000, 1000, 4, -direction, direction, 20, 0, {}, {}, {}, 0)
             bars = [f.Bar(T, 1000, 1001, 999, 1000, 1, 1)] * 5 + [
                 f.Bar(T, 1000, 1002, 998, 1000 - 2 * direction, 1, 1)
             ]
@@ -574,7 +626,7 @@ class StrategyTests(unittest.TestCase):
                 sum(row.net for row in book.attribution.rows.values()), book.cash - 1_000_000
             )
             sim.finish()
-            data = sim.portfolio.report.data("base")
+            data = sim.portfolio.report.data()
             (trade,) = data["trades"]
             self.assertEqual([e["left"] for e in trade["fills"]], [3, 5, 6, 5, 0])
             opening, closing = ("买入", "卖出") if direction > 0 else ("卖出", "买入")
@@ -590,6 +642,31 @@ class StrategyTests(unittest.TestCase):
             single.review(hour._replace(s10=-direction, close=1000 - direction), bars)
             self.assertEqual(single.reason, "REV")
 
+    def test_neutral_cancels_entry_but_late_partial_fill_keeps_its_score(self):
+        for d in (1, -1):
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.portfolio.main = {"m": CODE}
+            series = self.portfolio.markets[CODE].series
+            series.valid = True
+            series.hour = f.Trend(T, 1000, 1000, 4, d, d, 20, 0, {d: 80, -d: 20}, {d: "B"}, {}, 80 * d)
+            order = self.b.request(self.s, d, 2, 1000, "B", 0, 4, T)
+            order.score = series.hour.scores[d]
+            self.sim.submit(order)
+            self.sim.manage(CODE, True)
+            self.assertFalse(self.sim.cancels)
+            series.hour = series.hour._replace(kinds={}, scores={1: 20, -1: 20}, direction_score=0)
+            self.sim.manage(CODE, True)
+            self.assertEqual(self.sim.cancels, [1])
+            self.sim.on_cancel(SimpleNamespace(order_id=1, instrument_id=CODE, cancel_volume=1))
+            self.assertIn(order.ref, self.b.pending)
+            self.sim.fill(1, 1, 1000)
+            self.assertFalse(self.b.pending)
+            # 空仓撤单后才收到成交，按既有异常退出规则清理，仍记录原信号分。
+            position = self.b.positions[CODE]
+            self.assertEqual((position.reason, position.target), ("EX", 0))
+            self.assertEqual(self.b.executions[-1]["score"], 80)
+
     def test_cancel_before_partial_trade_and_duplicate_callback(self):
         self.sim.on_tick(tick())
         order = self.b.request(self.s, 1, 3, 1000, "B", 0, 4, T)
@@ -603,7 +680,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(self.b.positions[CODE].batches, [2])
         self.assertFalse(self.b.pending)
         self.sim.finish()
-        report = self.portfolio.report.data("base")
+        report = self.portfolio.report.data()
         self.assertEqual(len(report["trades"][0]["fills"]), 2)
         self.assertEqual(report["days"][0]["holdings"][0]["qty"], 2)
         self.assertEqual(report["days"][0]["net"]["m多"], -4)
@@ -631,7 +708,12 @@ class StrategyTests(unittest.TestCase):
         report.begin_day(self.portfolio)
         for i, d in enumerate((1, 1, 0, 1, -1, 0, 0, -1)):
             stamp = T + i * 60 * M
-            hour = SimpleNamespace(time=stamp, kinds={d: "B"} if d else {}, scores={1: 71, -1: 30})
+            hour = SimpleNamespace(
+                time=stamp,
+                kinds={d: "B"} if d else {},
+                scores={1: 45 + 30 * d, -1: 45 - 30 * d},
+                direction_score=80 * d,
+            )
             bar = SimpleNamespace(time=stamp, close=1000 + i)
             report.record_hour("20260701", CODE, bar, hour)
             report.record_hour("20260701", "m2701", bar, hour)
@@ -646,7 +728,10 @@ class StrategyTests(unittest.TestCase):
                 ("观望", "空", 1007),
             ],
         )
-        self.assertEqual(report.turns[-1]["long"], 71)
+        self.assertEqual(report.turns[-1]["long"], 15)
+        self.assertEqual(report.turns[-1]["direction_score"], -80)
+        self.assertEqual([h[5] for h in report.hours if h[2] == CODE], [80, 80, 0, 80, -80, 0, 0, -80])
+        self.assertTrue(all(len(h) == 4 for h in report.hours if h[2] != CODE))
         self.assertFalse(report.fills)
         self.portfolio.main.clear()
         report.begin_day(self.portfolio)
@@ -656,10 +741,11 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(len(report.hours[-1]), 4)
         self.assertEqual(len(report.turns), 6)
         hour.kinds = {}
+        hour.direction_score = 0
         report.record_hour("20260702", CODE, bar, hour)
         self.assertIsNone(report.turns[-1]["prior"])
         self.assertEqual(report.turns[-1]["side"], "观望")
-        self.assertEqual(report.hours[-1][-1], "观望")
+        self.assertEqual(report.hours[-1][4:], ["观望", 0])
 
     def test_shared_windows_layout_without_report_in_client(self):
         src = Path(f.__file__).parent
@@ -681,7 +767,6 @@ class StrategyTests(unittest.TestCase):
                 QUANTFAIR_ACCESS_KEY="fake",
                 QUANTFAIR_ACCESS_SECRET="fake",
                 V1_OPEN_REPORT="0",
-                V1_CASE="base",
             ),
         ):
             root = Path(folder)
@@ -714,7 +799,7 @@ class StrategyTests(unittest.TestCase):
             sim.on_tick(tick(datetime.fromisoformat(f.END).replace(hour=10), 950))
             sim.finish()
             sim.finish()
-            data = sim.portfolio.report.data("base")
+            data = sim.portfolio.report.data()
             (row,) = data["days"]
             self.assertEqual(row["day"], "20260702")
             self.assertEqual(row["net"], {"m" + f.side(direction): 48})
@@ -745,12 +830,14 @@ class StrategyTests(unittest.TestCase):
                 QUANTFAIR_ACCESS_KEY="fake_key",
                 QUANTFAIR_ACCESS_SECRET="fake_secret",
                 V1_OPEN_REPORT="1",
-                V1_CASE="no_add",
             ),
+            patch.dict(f.CONFIG, max_adds=1),
             patch("webbrowser.open") as browser,
         ):
+            parameters = f.CONFIG.copy()
             reporting.run_backtest(f)
-            (report,) = (Path(folder) / "backtest_reports").glob("V1_no_add_*.html")
+            self.assertEqual(f.CONFIG, parameters)
+            (report,) = (Path(folder) / "backtest_reports").glob("V1_[0-9]*.html")
             browser.assert_called_once_with(report.resolve().as_uri())
             html = report.read_text(encoding="utf-8")
             self.assertNotIn("fake_key", html)
@@ -759,7 +846,8 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual([d["day"] for d in data["days"]], ["20260701"])
             self.assertIsNone(data["sharpe"])
             self.assertIn("没有成交", "".join(data["warnings"]))
-            self.assertEqual(data["settings"]["max_adds"], 0)
+            self.assertEqual(data["settings"]["max_adds"], 1)
+            self.assertEqual(data["settings"]["min_score"], 75)
             self.assertNotIn(
                 "</script><script>bad", reporting.report_html({"data": "</script><script>bad"})
             )
@@ -863,7 +951,20 @@ class StrategyTests(unittest.TestCase):
                     "20260701",
                 )
             score = 90 if code == "jd2609" else 70
-            series.hour = f.Trend(T - 60 * M, 1000, 999, 2, 1, 1, 30, 1, {1: score}, {1: "B"}, {})
+            series.hour = f.Trend(
+                T - 60 * M,
+                1000,
+                999,
+                2,
+                1,
+                1,
+                30,
+                1,
+                {1: score, -1: score - 65},
+                {1: "B"},
+                {},
+                65 * 100 / 75,
+            )
             series.valid = True
         self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002))
         self.assertFalse(self.sim.orders)
@@ -873,7 +974,7 @@ class StrategyTests(unittest.TestCase):
         self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002, code="jd2609"))
         self.assertEqual(self.sim.orders[0][1]["volume"], 1)
 
-    def test_no_add_no_overpriced_entry_and_rejection(self):
+    def test_disabled_pyramiding_overpriced_entry_and_rejection(self):
         f.CONFIG["max_adds"] = 0
         position = self.position(price=1000)
         position.stop = 1005
@@ -1169,3 +1270,6 @@ class MonitorTests(unittest.TestCase):
             self.strategy.on_start()
         with patch.dict(f.CONFIG, holdings_throttle_min=0), self.assertRaises(ValueError):
             f.V1().on_start()
+        for limit in (-1, 101):
+            with patch.dict(f.CONFIG, min_score=limit), self.assertRaises(ValueError):
+                f.V1().on_start()

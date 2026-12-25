@@ -18,7 +18,6 @@ from configs_v1 import (
     PRODUCTS,
     REASONS,
     REPLAY_FROM,
-    SCENARIOS,
     START,
     VERSION,
     side,
@@ -56,10 +55,10 @@ class BacktestReport:
         direction = next(iter(hour.kinds), 0)
         # 每小时保留状态，按月筛选时也能看到上月延续的观望。
         state = side(direction) if direction else "观望"
-        self.hours[-1].append(state)
-        self.record_direction(day, stamp, code, state, hour.scores, bar.close)
+        self.hours[-1].extend((state, hour.direction_score))
+        self.record_direction(day, stamp, code, state, hour, bar.close)
 
-    def record_direction(self, day, stamp, code, state, scores, price):
+    def record_direction(self, day, stamp, code, state, hour, price):
         """只在首次判断和状态变化时标点。"""
         prior = self.bias.get(code)
         if state == prior:
@@ -73,8 +72,9 @@ class BacktestReport:
                 "price": price,
                 "side": state,
                 "prior": prior,
-                "long": scores.get(1),
-                "short": scores.get(-1),
+                "direction_score": hour.direction_score,
+                "long": hour.scores.get(1),
+                "short": hour.scores.get(-1),
             }
         )
 
@@ -143,7 +143,7 @@ class BacktestReport:
                 del active[code]
         return trades
 
-    def data(self, scenario):
+    def data(self):
         capital = CONFIG["capital"]
         peak = previous = capital
         returns = []
@@ -171,7 +171,6 @@ class BacktestReport:
         sigma = stdev(returns) if valid and len(returns) > 1 else 0
         return {
             "version": VERSION,
-            "scenario": scenario,
             "capital": capital,
             "days": days,
             "trades": self.trades(),
@@ -190,7 +189,15 @@ class BacktestReport:
             "stats": self.stats,
             "warnings": warnings,
             "settings": {
-                k: CONFIG[k] for k in ("max_adds", "portfolio_margin", "margin", "fee", "slip_ticks")
+                k: CONFIG[k]
+                for k in (
+                    "max_adds",
+                    "portfolio_margin",
+                    "margin",
+                    "fee",
+                    "slip_ticks",
+                    "min_score",
+                )
             },
         }
 
@@ -200,19 +207,19 @@ def report_html(data):
     return REPORT_HTML.replace("__REPORT_DATA__", payload.replace("<", r"\u003c"))
 
 
-def save_report(portfolio, scenario):
+def save_report(portfolio):
     import webbrowser
 
     if not portfolio.report.days:
         print("[V1报告] 评估期无有效行情，未生成报告。")
         return
-    data = portfolio.report.data(scenario)
+    data = portfolio.report.data()
     missing = [code for code, market in portfolio.markets.items() if not market.day]
     if missing:
         data["warnings"].append("以下合约全程未收到有效 Tick，请核对行情覆盖。" + "、".join(missing))
     folder = Path(__file__).resolve().parent / "backtest_reports"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{VERSION}_{scenario}_{datetime.now():%Y%m%d_%H%M%S_%f}.html"
+    path = folder / f"{VERSION}_{datetime.now():%Y%m%d_%H%M%S_%f}.html"
     path.write_text(report_html(data), encoding="utf-8")
     print("[V1报告]", path)
     if os.getenv("V1_OPEN_REPORT", "1") != "0":
@@ -310,13 +317,13 @@ let page = D.legacy ? 6 : 0,
   charts = [];
 $("version").textContent = D.version;
 $("period").textContent =
-  `${date(days[0].day)} 至 ${date(last.day)}　·　${n} 个交易日　·　${D.scenario}　·　人民币元`;
+  `${date(days[0].day)} 至 ${date(last.day)}　·　${n} 个交易日　·　人民币元`;
 $("warnings").innerHTML = D.warnings.map((w) => `<div class="note">${esc(w)}</div>`).join("");
 const settings = D.settings;
 $("method").innerHTML =
   `评估区间 [${esc(D.start)}, ${esc(D.end)})　·　样本外起点 ${date(D.split)}　·　按交易日归属夜盘，阴影标记样本外。<br>
 年化按 252 个交易日复利折算，夏普采用日收益率样本标准差、无风险利率为零。日终回撤从含初始资金的最高权益计算。<br>
-${settings ? `默认假设　保证金率 ${pct(settings.margin)}　·　组合上限 ${pct(settings.portfolio_margin)}　·　双边费 ${settings.fee} 元/手　·　每边容忍 ${settings.slip_ticks} 跳　·　最多加仓 ${settings.max_adds} 次` : "历史日志复盘，参数以原始回测为准。"}`;
+${settings ? `本次参数　方向分门槛 ±${settings.min_score}　·　保证金率 ${pct(settings.margin)}　·　组合上限 ${pct(settings.portfolio_margin)}　·　双边费 ${settings.fee} 元/手　·　每边容忍 ${settings.slip_ticks} 跳　·　最多加仓 ${settings.max_adds} 次` : "历史日志复盘，参数以原始回测为准。"}`;
 function panel(title, body, note = "") {
   return `<section><h2>${title}</h2>${body}${note ? `<p class="muted">${note}</p>` : ""}</section>`;
 }
@@ -439,6 +446,13 @@ function select(i) {
   }
   if ($("leader")) $("leader").textContent = "当日候选主力　" + (days[i].leaders[product] || "—");
 }
+function directionSummary(hours) {
+  if (D.legacy) return "";
+  const valid = hours.filter((h) => h[4]);
+  if (!valid.length) return "暂无有效主力小时线";
+  const count = (state) => valid.filter((h) => h[4] === state).length;
+  return `主力有效小时线 ${valid.length} 根 · 看多 ${count("多")} · 看空 ${count("空")} · 观望 ${count("观望")}（${pct(count("观望") / valid.length)}）`;
+}
 function overview() {
   const profit = last.equity - capital,
     wins = closed.filter((t) => t.net > 0),
@@ -476,7 +490,7 @@ function overview() {
   );
   const limit = Math.max(...parts.map((a) => Math.abs(a[1])));
   return (
-    metricsTop +
+    metricsTop + `<p class="muted">${directionSummary(D.hours)}</p>` +
     `<section>${plot("组合累计净盈亏 · 元", [series("累计净盈亏", (d) => d.equity - capital)], signed, "area", 255)}${slider()}<p class="muted" id="detail"></p></section>` +
     '<div class="duo">' +
     panel(
@@ -692,7 +706,7 @@ function trades() {
         [
           "查看成交",
           "首仓",
-          "评分",
+          "首仓排序分",
           "首次成交",
           "首价",
           "最后平仓",
@@ -712,7 +726,7 @@ function showFills(i) {
   $("fills").innerHTML =
     `<h2>${esc(t.code)} · ${esc(t.side)}　成交明细</h2>` +
     table(
-      ["编号", "交易日", "时间", "操作", "原因", "手数", "成交价", "费用", "余仓", "入场 ATR"],
+      ["编号", "交易日", "时间", "操作", "原因", "手数", "成交价", "费用", "余仓", "排序分", "入场 ATR"],
       t.fills.map((e) => [
         esc(e.ref),
         date(e.day),
@@ -723,6 +737,7 @@ function showFills(i) {
         e.price,
         num(e.fee),
         e.left,
+        e.score ?? "—",
         e.score == null ? "—" : num(e.atr),
       ]),
     ) +
@@ -751,10 +766,10 @@ function eventName(e) {
   return (e.prior ? states[e.prior].name + " → " : "首次") + states[e.side].name;
 }
 function eventInfo(e) {
-  if (e.order_side) return `${e.qty} 手 · ${esc(e.reason)} · ${esc(e.ref)}`;
+  if (e.order_side) return `${e.qty} 手 · ${esc(e.reason)} · ${esc(e.ref)}` + (e.score == null ? "" : ` · 排序分 ${e.score}`);
   if (D.legacy) return "日志中观察到的方向";
-  const note = e.side === "观望" ? " · 多空均未通过筛选，暂停开仓和加仓" : "";
-  return `多头 ${e.long ?? "—"} 分 · 空头 ${e.short ?? "—"} 分${note}`;
+  const note = e.side === "观望" ? " · 暂停开仓和加仓" : "";
+  return `方向分 ${signed(e.direction_score)} · 多头 ${e.long ?? "—"} 分 · 空头 ${e.short ?? "—"} 分${note}`;
 }
 function eventColor(e) {
   return e.order_side
@@ -796,9 +811,10 @@ function eventPage() {
     eventInfo(e),
   ]);
   charts.push({ events, hours, span });
+  const rule = settings ? `方向分高于 +${settings.min_score} 看多，低于 −${settings.min_score} 看空，含边界观望。` : "";
   const hint = D.legacy
     ? "旧日志没有连续小时价格。三角形为成交价，菱形是首次观察到该方向的日志时间，可能晚于实际转向或漏记。"
-    : "小点表示主力合约每个有效小时的判断，菱形标出首次判断和状态变化。观望时不开仓、不加仓，已有仓位按退出规则管理。看多或看空后仍需分钟信号、报价和风控通过才能下单。";
+    : `${directionSummary(hours)}。${rule}小点表示每小时判断，菱形标出首次判断和状态变化。开加仓还需分钟确认、报价和风控通过，按单侧分排序。退出独立判断。`;
   return (
     panel(
       `${esc(contract)} · 成交 ${count} 笔　状态切换 ${events.filter((e) => e.prior).length} 次${D.legacy ? "（日志可见）" : ""}`,
@@ -848,10 +864,10 @@ function drawEvents(c) {
   if (hours.length) {
     let line = "",
       prior = -2;
-    for (const [i, [d, t, , v, state]] of hours.entries()) {
+    for (const [i, [d, t, , v, state, score]] of hours.entries()) {
       if (state) {
         const {y: pos, color} = states[state];
-        html += `<circle cx="${x(d,t)}" cy="${pos}" r="2" fill="${color}" opacity=".65"/>`;
+        html += `<circle cx="${x(d,t)}" cy="${pos}" r="2" fill="${color}" opacity=".65"><title>${esc(t)} · ${states[state].name} · 方向分 ${signed(score)}</title></circle>`;
       }
       const start = order.get(d) > prior + 1;
       if (start && (!hours[i+1] || order.get(hours[i+1][0]) > order.get(d)+1)) {
@@ -1123,15 +1139,10 @@ def run_backtest(module):
     engine = import_module("pythongo.backtesting.engine")
     from pythongo.backtesting.models import Config
 
-    scenario = os.getenv("V1_CASE", "base")
-    if scenario not in SCENARIOS:
-        raise ValueError(f"V1_CASE 请选择 {list(SCENARIOS)}")
-    # 原地更新，使策略也能读到对照组的参数。必须在创建 V1 和模拟账本之前完成。
-    CONFIG.update(SCENARIOS[scenario])
     print(
-        "[V1方案]",
-        scenario,
-        "加仓次数/组合保证金上限/保证金率/双边费",
+        "[V1参数]",
+        "方向分门槛/加仓次数/组合保证金上限/保证金率/双边费",
+        CONFIG["min_score"],
         CONFIG["max_adds"],
         CONFIG["portfolio_margin"],
         CONFIG["margin"],
@@ -1186,7 +1197,7 @@ def run_backtest(module):
     # 如果 on_stop 已做过汇总，finish 会跳过重复工作。生成 HTML 要等 run 返回。
     strategy.finish()
     try:
-        save_report(strategy.portfolio, scenario)
+        save_report(strategy.portfolio)
     except (OSError, TypeError, ValueError, ArithmeticError) as exc:
         print(f"[V1报告] 生成失败，请检查目录权限和数据。终端汇总仍可用。{exc}")
 

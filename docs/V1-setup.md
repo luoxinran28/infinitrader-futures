@@ -38,6 +38,18 @@ pyStrategy/
 
 只用客户端可省略 `reports_v1.py`。配置、报告都放在 `self_strategy` 的上一级。若提示找不到 `configs_v1`，确认放入当前客户端使用的 `pyStrategy`，并核对 Windows 未隐藏额外的 `.txt` 后缀。
 
+## 更新已有的 PythonLAB 部署
+
+1. 等当前回测结束，备份本地改过的配置。本次请按上图一起替换三个文件，确认策略文件已改名为 `self_strategy/V1.py`。无需替换 `pythongo`、行情缓存或复制 Markdown 文档。
+2. 如需保留自定义参数，请将相应数值填入新版 `configs_v1.py`。以后只调整参数时，保存配置并重新运行报告即可。
+3. 在 `pyStrategy` 目录的 PowerShell 窗口执行下列命令。启动时核对 `[V1参数]`，默认方向分门槛为 75。
+
+```powershell
+python .\reports_v1.py
+```
+
+打开本次生成的 HTML，在「买卖与转向」核对方向分高于 +75 看多、低于 −75 看空、含边界观望。旧 HTML 保留生成时的参数，不会自动更新。仅使用 PythonLAB 时重新运行脚本即可。若 PythonGO 也在使用同一份配置，暂停观察实例，重启客户端后重新加载 V1。
+
 ## A · 跑六个月历史
 
 按[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)准备 QuantFair 密钥和数据权限。在 `pyStrategy` 终端执行下列命令。脚本直接导入 `self_strategy/V1.py`，不需要在客户端创建实例。

@@ -26,13 +26,15 @@ from configs_v1 import (
 from pythongo.base import BaseParams, BaseState, BaseStrategy, Field
 
 Bar = namedtuple("Bar", "time open high low close volume oi")
-Trend = namedtuple("Trend", "time close slow atr s5 s10 adx er scores kinds turns")
+Trend = namedtuple("Trend", "time close slow atr s5 s10 adx er scores kinds turns direction_score")
 Spec = namedtuple("Spec", "code product chain mult tick long short fee low high deadline maximum")
 Quote = namedtuple("Quote", "last bid ask")
 Budget = namedtuple("Budget", "equity available margin risk chain factor")
 Signal = namedtuple("Signal", "score code direction kind atr time")
 
 DIRECTIONS = (1, -1)
+# MA10、MA5、排列、收盘位置、涨跌、结构、持仓量。量能与波动的公共分相减抵消。
+DIRECTION_MAX = 15 + 10 + 10 + 10 + 5 + 10 + 15
 MINUTE = timedelta(minutes=1)
 
 
@@ -49,7 +51,8 @@ def number(value):
 
 def score_line(hour):
     return (
-        f"60m {hour.time:%m-%d %H:%M} | 多{hour.scores[1]} 空{hour.scores[-1]} | "
+        f"60m {hour.time:%m-%d %H:%M} | 方向分{hour.direction_score:+.2f} "
+        f"多{hour.scores[1]} 空{hour.scores[-1]} | "
         f"快斜率{hour.s5:+.2f} 慢斜率{hour.s10:+.2f} ATR{hour.atr:.2f} "
         f"ADX{hour.adx:.2f} ER{hour.er:.2f}"
     )
@@ -64,7 +67,7 @@ def waiting_reason(series):
     if tail or remaining < series.minutes_left:
         return "尾段或剩余交易时间不足"
     if not series.hour.kinds:
-        return "趋势或评分未达标"
+        return f"观望，方向分{series.hour.direction_score:+.2f}"
     return "等待1m确认" + "、".join(side(d) + REASONS[k] for d, k in series.hour.kinds.items())
 
 
@@ -107,8 +110,13 @@ def _wilder(rows, period):
     return true_range / period, adx, ratios
 
 
+def _score_direction(score):
+    limit = CONFIG["min_score"]
+    return 1 if score > limit else -1 if score < -limit else 0
+
+
 def trend(rows):
-    """仅传入收完的小时线。两侧独立评分，先检查回调恢复，再判断突破。"""
+    """已收小时线的方向分决定候选，单侧分供开加仓排序。回调恢复优先于突破。"""
     period, pull_hours = CONFIG["period"], CONFIG["pull_hours"]
     if len(rows) < max(CONFIG["warmup"], period + 41, 2 * period, pull_hours + 13):
         return None
@@ -125,7 +133,6 @@ def trend(rows):
     slope = [(ma(5, j) - ma(5, j + 3)) / atr for j in range(pull_hours + 1)]
     s5, s10 = slope[0], (slow - ma(10, 3)) / atr
     width = abs(fast - slow) / atr
-    flat = width < CONFIG["width"] and abs(s5) < CONFIG["flat_fast"]
     path = sum(abs(previous - bar) for previous, bar in zip(closes[-11:-1], closes[-10:]))
     er = abs(closes[-1] - closes[-11]) / path if path else 0
     base = sum(bar.volume for bar in rows[-6:-1]) / 5.0
@@ -133,10 +140,10 @@ def trend(rows):
         return None
     volume_ratio = rows[-1].volume / base
     hist = sorted(ratios[-41:-1])
-    volume_score = (
+    common_score = (
         15 if volume_ratio >= 1.5 else 10 if volume_ratio >= 1 else 5 if volume_ratio >= 0.7 else 0
     )
-    volume_score += 10 * (_percentile(hist, 0.15) <= ratios[-1] <= _percentile(hist, 0.80))
+    common_score += 10 * (_percentile(hist, 0.15) <= ratios[-1] <= _percentile(hist, 0.80))
     scores, kinds, turns = {}, {}, {}
     for direction in DIRECTIONS:
         aligned = direction * (fast - slow) > 0 and direction * s5 > 0
@@ -154,7 +161,7 @@ def trend(rows):
         moving = direction * (closes[-1] - closes[-2]) > 0
         broke = direction * (closes[-1] - _extreme(rows[-4:-1], direction)) > 0
         score = (
-            volume_score
+            common_score
             + 15 * qualifies
             + 10 * (direction * s5 > 0)
             + 10 * (aligned and width >= CONFIG["width"])
@@ -163,15 +170,15 @@ def trend(rows):
         if moving:
             score += 15 if rows[-1].oi > rows[-2].oi else 5
         scores[direction] = score
-        if qualifies and adx >= CONFIG["adx"] and not flat and (pull or aligned):
-            kinds[direction] = "P" if pull else "B"
-    for direction in list(kinds):
-        if (
-            scores[direction] < CONFIG["min_score"]
-            or scores[direction] - scores[-direction] < CONFIG["min_gap"]
-        ):
-            del kinds[direction]
-    return Trend(rows[-1].time, closes[-1], slow, atr, s5, s10, adx, er, scores, kinds, turns)
+
+    direction_score = (scores[1] - scores[-1]) * 100 / DIRECTION_MAX
+    direction = _score_direction(direction_score)
+    if direction:
+        # 没有同向回调恢复时，仍须等完整的分钟突破。
+        kinds[direction] = "P" if direction in turns else "B"
+    return Trend(
+        rows[-1].time, closes[-1], slow, atr, s5, s10, adx, er, scores, kinds, turns, direction_score
+    )
 
 
 def _hm(value):
@@ -1090,7 +1097,7 @@ class Portfolio:
         self.entry_notes[spec.code] = "已预占，等待下一笔报价"
         print(
             f"[交易信号] {signal.time} {spec.code} {side(direction)} | {REASONS[signal.kind]} "
-            f"评分{signal.score} ATR{signal.atr:.2f} | {action(signal.kind, layer)}{qty}手 {order.ref}"
+            f"排序分{signal.score} ATR{signal.atr:.2f} | {action(signal.kind, layer)}{qty}手 {order.ref}"
         )
 
     @staticmethod
@@ -1415,7 +1422,7 @@ class ClientMonitor:
         signal = series.signal(code)
         note = waiting_reason(series)
         if signal:
-            note = f"出现{side(signal.direction)}{REASONS[signal.kind]}，评分{signal.score}，仅观察"
+            note = f"出现{side(signal.direction)}{REASONS[signal.kind]}，排序分{signal.score}，仅观察"
         status = (note, series.hour.time if series.hour else None)
         if status != item.last_status or signal:
             item.last_status = status
@@ -1564,6 +1571,8 @@ class V1(BaseStrategy):
         self.submitting = None
 
     def on_start(self):
+        if not 0 <= CONFIG["min_score"] <= 100:
+            raise ValueError("方向分门槛必须在 0 到 100 之间")
         if type(CONFIG["holdings_throttle_min"]) is not int or CONFIG["holdings_throttle_min"] <= 0:
             raise ValueError("持仓刷新间隔必须为正整数分钟")
         if self.started:
@@ -1718,7 +1727,7 @@ class V1(BaseStrategy):
         print(
             f"【触发{action(order.reason, order.layer)}】{self.portfolio.now} {spec.code} "
             f"{'多' if order.direction > 0 else '空'} {order.qty}手 报价{order.price} "
-            f"评分{order.score if order.score is not None else '--'} ATR{order.atr:.2f} 保护价{stop} "
+            f"排序分{order.score if order.score is not None else '--'} ATR{order.atr:.2f} 保护价{stop} "
             f"单手风险{_risk(spec, order.direction, order.price, stop):.2f} | {REASONS[order.reason]} {order.ref}"
         )
         order.sent = True

@@ -47,7 +47,7 @@ PRODUCTS = {
 CONFIG = {
     "capital": 1_000_000,  # 回测初始本金（元），不影响客户端账户。
     "holdings_throttle_min": 5,  # 客户端定时输出间隔。收到持仓或委托变化时立即刷新。
-    "log_detail": False,  # True 时额外输出每次小时更新的多空分数、斜率、ATR、ADX、ER。
+    "log_detail": False,  # True 时额外输出小时方向分、多空分数、斜率、ATR、ADX、ER。
     # 交易成本、选月和报单限制。
     "margin": 0.15,  # 保证金率假设，0.15 表示合约价值的 15%。
     "fee": 4.0,  # 每手开平合计费用（元）。
@@ -64,11 +64,9 @@ CONFIG = {
     "monitor_history_days": 25,  # 客户端每合约启动时分批查询的总交易日数，0 关闭额外查询。
     "period": 14,  # ATR（波动幅度）和 ADX（趋势强度）的小时周期。
     "slope": 0.15,  # 慢线相对 3 根小时前的最小顺向变化，也用于 REV 反向确认。
-    "adx": 20,  # 趋势强度下限，调高会过滤更多弱趋势。
     "width": 0.10,  # 快慢线间距达到此值才有排列加分。
-    "flat_fast": 0.10,  # 线距小于 width 且快线变化幅度低于此值，视为横盘。
-    "min_score": 65,  # 本方向最低分，调高会减少入选机会。
-    "min_gap": 15,  # 本方向至少领先反方向多少分。
+    "min_score": 75,  # 方向分严格超过 +75 看多、低于 -75 看空，含边界观望。
+    # 分钟确认与持仓管理。
     "pull_hours": 2,  # P 快线恢复顺向后，允许确认的小时线根数。
     "breakout": 20,  # B 比较此前多少根分钟线的最高价或最低价。
     "reset": 5,  # B 未回到原突破位时，再次突破前所需的整理分钟数。
@@ -111,12 +109,3 @@ REASONS = {
 
 def side(direction):
     return "多" if direction > 0 else "空"
-
-
-# 对照组每次用全新的回测进程，避免沿用上一轮引擎的资金、订单和数据状态。
-SCENARIOS = {
-    "base": {},
-    "no_add": {"max_adds": 0},
-    "margin30": {"portfolio_margin": 0.30},
-    "stress": {"margin": 0.20, "fee": 8.0, "slip_ticks": 2},
-}
