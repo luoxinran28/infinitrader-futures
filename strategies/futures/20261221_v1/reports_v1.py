@@ -51,25 +51,28 @@ class BacktestReport:
         """同合约小时收盘价。方向只看入选主力的小时资格，不依赖分钟确认或成交。"""
         stamp = bar.time.isoformat(" ", timespec="seconds")
         self.hours.append([day, stamp, code, bar.close])
-        if code not in self.leaders or not hour or hour.time != bar.time or len(hour.kinds) != 1:
+        if code not in self.leaders or not hour or hour.time != bar.time:
             return
-        direction = next(iter(hour.kinds))
-        self.record_direction(day, stamp, code, direction, hour.scores, bar.close)
+        direction = next(iter(hour.kinds), 0)
+        # 每小时保留状态，按月筛选时也能看到上月延续的观望。
+        state = side(direction) if direction else "观望"
+        self.hours[-1].append(state)
+        self.record_direction(day, stamp, code, state, hour.scores, bar.close)
 
-    def record_direction(self, day, stamp, code, direction, scores, price):
-        """比较最近两次有明确方向的判断。中间可以有观望，同向恢复不重复标点。"""
+    def record_direction(self, day, stamp, code, state, scores, price):
+        """只在首次判断和状态变化时标点。"""
         prior = self.bias.get(code)
-        if direction == prior:
+        if state == prior:
             return
-        self.bias[code] = direction
+        self.bias[code] = state
         self.turns.append(
             {
                 "day": day,
                 "time": stamp,
                 "code": code,
                 "price": price,
-                "side": side(direction),
-                "prior": side(prior) if prior else None,
+                "side": state,
+                "prior": prior,
                 "long": scores.get(1),
                 "short": scores.get(-1),
             }
@@ -738,23 +741,27 @@ const buyColor = "#007e69",
   sellColor = "#bd4830",
   bullColor = "#1760be",
   bearColor = "#9047b0";
+const states = {
+  多: { name: "看多", y: 18, color: bullColor },
+  观望: { name: "观望", y: 40, color: "#526579" },
+  空: { name: "看空", y: 62, color: bearColor },
+};
 function eventName(e) {
   if (e.order_side) return e.order_side + " · " + e.action.replace("仓", e.side);
-  return (e.prior ? "看" + e.prior + " → 看" : "首次看") + e.side;
+  return (e.prior ? states[e.prior].name + " → " : "首次") + states[e.side].name;
 }
 function eventInfo(e) {
   if (e.order_side) return `${e.qty} 手 · ${esc(e.reason)} · ${esc(e.ref)}`;
   if (D.legacy) return "日志中观察到的方向";
-  return `多头 ${e.long ?? "—"} 分 · 空头 ${e.short ?? "—"} 分`;
+  const note = e.side === "观望" ? " · 多空均未通过筛选，暂停开仓和加仓" : "";
+  return `多头 ${e.long ?? "—"} 分 · 空头 ${e.short ?? "—"} 分${note}`;
 }
 function eventColor(e) {
   return e.order_side
     ? e.order_side === "买入"
       ? buyColor
       : sellColor
-    : e.side === "多"
-      ? bullColor
-      : bearColor;
+    : states[e.side].color;
 }
 function eventPage() {
   if (!contract) return panel("买卖与转向", "暂无完整小时线或成交记录。");
@@ -776,7 +783,7 @@ function eventPage() {
   const span = days
     .filter((d) => visible(d.day) && d.day >= dates[0] && d.day <= dates.at(-1))
     .map((d) => d.day);
-  const legend = `<div class="readings"><b style="color:${buyColor}">▲ 买入</b><b style="color:${sellColor}">▼ 卖出</b><b style="color:${bullColor}">◆ 看多</b><b style="color:${bearColor}">◆ 看空</b><span>◇ 首次方向</span>${hours.length ? "<span>━ 小时收盘价</span>" : ""}</div>`;
+  const legend = `<div class="readings"><b style="color:${buyColor}">▲ 买入</b><b style="color:${sellColor}">▼ 卖出</b><b style="color:${bullColor}">◆ 看多</b><b style="color:${states.观望.color}">◆ 观望</b><b style="color:${bearColor}">◆ 看空</b><span>◇ 首次状态</span>${hours.length ? "<span>━ 小时收盘价</span>" : ""}</div>`;
   const count = events.filter((e) => e.order_side).length;
   const controls = events.length
     ? `<div class="row"><button id="beforeEvent">上一点</button><strong id="eventRead" aria-live="polite"></strong><button id="afterEvent">下一点</button></div>`
@@ -791,10 +798,10 @@ function eventPage() {
   charts.push({ events, hours, span });
   const hint = D.legacy
     ? "旧日志没有连续小时价格。三角形为成交价，菱形是首次观察到该方向的日志时间，可能晚于实际转向或漏记。"
-    : "仅在该合约入选主力时判断方向。菱形表示最近一次明确的小时方向改变，期间可有观望。小时线方向不等于成交。";
+    : "小点表示主力合约每个有效小时的判断，菱形标出首次判断和状态变化。观望时不开仓、不加仓，已有仓位按退出规则管理。看多或看空后仍需分钟信号、报价和风控通过才能下单。";
   return (
     panel(
-      `${esc(contract)} · 成交 ${count} 笔　方向切换 ${events.filter((e) => e.prior).length} 次${D.legacy ? "（日志可见）" : ""}`,
+      `${esc(contract)} · 成交 ${count} 笔　状态切换 ${events.filter((e) => e.prior).length} 次${D.legacy ? "（日志可见）" : ""}`,
       legend +
         '<svg id="eventPlot" role="img" aria-label="合约价格、买卖与方向切换" height="354"></svg>' +
         controls,
@@ -822,11 +829,8 @@ function drawEvents(c) {
   const low = Math.min(...values),
     high = Math.max(...values);
   const y = (v) => (low === high ? (bottom + top) / 2 : bottom - ((v - low) / (high - low)) * (bottom - top));
-  let html = `<rect x="${l}" y="6" width="${r - l}" height="56" rx="6" fill="#f1f5fa"/>`;
-  for (const [label, pos] of [
-    ["看多", 22],
-    ["看空", 47],
-  ]) {
+  let html = `<rect x="${l}" y="6" width="${r - l}" height="70" rx="6" fill="#f1f5fa"/>`;
+  for (const {name: label, y: pos} of Object.values(states)) {
     html += `<text x="${l - 10}" y="${pos + 4}" text-anchor="end">${label}</text><path d="M${l} ${pos}H${r}" stroke="#d4e0ed"/>`;
   }
   if (values.length) {
@@ -844,7 +848,11 @@ function drawEvents(c) {
   if (hours.length) {
     let line = "",
       prior = -2;
-    for (const [i, [d, t, , v]] of hours.entries()) {
+    for (const [i, [d, t, , v, state]] of hours.entries()) {
+      if (state) {
+        const {y: pos, color} = states[state];
+        html += `<circle cx="${x(d,t)}" cy="${pos}" r="2" fill="${color}" opacity=".65"/>`;
+      }
       const start = order.get(d) > prior + 1;
       if (start && (!hours[i+1] || order.get(hours[i+1][0]) > order.get(d)+1)) {
         html += `<circle cx="${x(d,t)}" cy="${y(v)}" r="3" fill="#587692"/>`;
@@ -856,7 +864,7 @@ function drawEvents(c) {
   }
   const points = events.map((e, i) => {
     const cx = x(e.day, e.time),
-      cy = e.order_side ? y(e.price) : e.side === "多" ? 22 : 47,
+      cy = e.order_side ? y(e.price) : states[e.side].y,
       ink = eventColor(e);
     const mark = e.order_side
       ? e.order_side === "买入"

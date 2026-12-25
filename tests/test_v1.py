@@ -629,7 +629,7 @@ class StrategyTests(unittest.TestCase):
         self.sim.on_tick(tick())
         self.portfolio.main = {"m": CODE}
         report.begin_day(self.portfolio)
-        for i, d in enumerate((1, 1, 0, 1, -1, 0, 1)):
+        for i, d in enumerate((1, 1, 0, 1, -1, 0, 0, -1)):
             stamp = T + i * 60 * M
             hour = SimpleNamespace(time=stamp, kinds={d: "B"} if d else {}, scores={1: 71, -1: 30})
             bar = SimpleNamespace(time=stamp, close=1000 + i)
@@ -637,7 +637,14 @@ class StrategyTests(unittest.TestCase):
             report.record_hour("20260701", "m2701", bar, hour)
         self.assertEqual(
             [(e["prior"], e["side"], e["price"]) for e in report.turns],
-            [(None, "多", 1000), ("多", "空", 1004), ("空", "多", 1006)],
+            [
+                (None, "多", 1000),
+                ("多", "观望", 1002),
+                ("观望", "多", 1003),
+                ("多", "空", 1004),
+                ("空", "观望", 1005),
+                ("观望", "空", 1007),
+            ],
         )
         self.assertEqual(report.turns[-1]["long"], 71)
         self.assertFalse(report.fills)
@@ -645,9 +652,14 @@ class StrategyTests(unittest.TestCase):
         report.begin_day(self.portfolio)
         self.portfolio.main = {"m": CODE}
         report.begin_day(self.portfolio)
-        hour.kinds = {-1: "P"}
+        report.record_hour("20260702", CODE, bar, None)
+        self.assertEqual(len(report.hours[-1]), 4)
+        self.assertEqual(len(report.turns), 6)
+        hour.kinds = {}
         report.record_hour("20260702", CODE, bar, hour)
         self.assertIsNone(report.turns[-1]["prior"])
+        self.assertEqual(report.turns[-1]["side"], "观望")
+        self.assertEqual(report.hours[-1][-1], "观望")
 
     def test_shared_windows_layout_without_report_in_client(self):
         src = Path(f.__file__).parent

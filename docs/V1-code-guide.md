@@ -66,7 +66,7 @@
 <details>
 <summary>附录 · 源码导读与部署说明（开发时展开）</summary>
 
-打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1186) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
+打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1194) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
 
 | 运行方式 | 谁先执行 | 谁创建实例 | 谁送入行情 | 结果 |
 | --- | --- | --- | --- | --- |
@@ -127,13 +127,13 @@ if __name__ == "__main__":
     run_backtest(import_module("self_strategy.V1"))
 ```
 
-这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1113)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
+这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1121)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
 
 1. 读取方案，校验日期。调用策略模块的 `contracts()` 展开候选月份，构造交易所和合约一一对应的 `Params`。
 2. 创建引擎的 `Config`。用 `strategy = module.V1()` 创建策略，此时默认仍为只读。
 3. 将 `BacktestReport()` 放入 `strategy.portfolio.report`，让组合在收线和日终时记录数据。再将该实例的 `backtest_enabled` 设为 `True`。
 4. 调用 `run(...)`。虽然参数名叫 `strategy_cls`，本项目传进去的是刚才准备好的实例 `strategy`。回放期间引擎按事件调用策略方法，这些由框架在适当时机调用的方法叫作**回调**。
-5. 引擎返回后调用 `strategy.finish()`。如果 `on_stop()` 已经汇总过，`reported` 会防止重复汇总。然后 [save_report](../strategies/futures/20261221_v1/reports_v1.py#L200) 在有有效评估日时写入 HTML。
+5. 引擎返回后调用 `strategy.finish()`。如果 `on_stop()` 已经汇总过，`reported` 会防止重复汇总。然后 [save_report](../strategies/futures/20261221_v1/reports_v1.py#L203) 在有有效评估日时写入 HTML。
 
 **为什么策略文件末尾也有一段启动代码？** [另一种入口](../strategies/futures/20261221_v1/strategies_v1.py#L1805) 供仅使用 PythonLAB、三个仓库文件同级时直接运行 `python strategies_v1.py`。这时 `sys.modules[__name__]` 就是当前策略模块，传给同一个 `run_backtest`。在共用布局中，策略由报告或客户端导入，条件为假，所以不会再启动一轮回测。
 
@@ -175,7 +175,7 @@ if __name__ == "__main__":
                   返回             模拟委托 → 成交回报 → 记账
 ```
 
-- **10:00 看多。** [Series.append](../strategies/futures/20261221_v1/strategies_v1.py#L199) 收齐小时线后调用 [trend](../strategies/futures/20261221_v1/strategies_v1.py#L110)。`hour.kinds` 表示通过资格和评分的方向。若这是入选主力后的首次明确方向，报告画空心菱形。与上次明确方向相反才画实心菱形。
+- **10:00 看多。** [Series.append](../strategies/futures/20261221_v1/strategies_v1.py#L199) 收齐小时线后调用 [trend](../strategies/futures/20261221_v1/strategies_v1.py#L110)。`hour.kinds` 表示通过资格和评分的方向。若多空都未通过，报告标为观望。入选主力后的首次有效判断画空心菱形，此后每次切换状态画实心菱形。
 - **10:04 突破。** [Series.signal](../strategies/futures/20261221_v1/strategies_v1.py#L251) 检查分钟确认条件。客户端可打印「出现多突破」。回测还要检查评估区间、主力资格、持仓、可用资金和风险预算，因此同一提示未必产生委托。
 - **获得新报价。** 回测在 [close_minute](../strategies/futures/20261221_v1/strategies_v1.py#L967) 按评分排列信号，由 `reserve` 预占预算。[manage](../strategies/futures/20261221_v1/strategies_v1.py#L1575) 在本合约有新报价时复核，再由 `submit` 提交模拟委托。触发收线的首笔新 Tick 就可能提供这份报价。
 - **收到模拟成交。** [on_trade](../strategies/futures/20261221_v1/strategies_v1.py#L1768) 去重并关联委托，[Book.fill](../strategies/futures/20261221_v1/strategies_v1.py#L555) 按实成量修改持仓、资金和费用。此时才有买卖三角形。未成交的信号没有三角形。
@@ -202,7 +202,7 @@ python -m unittest discover -s tests -v
 
 ## PythonLAB 怎样复用 Tick 文件
 
-[LocalFirstMarket](../strategies/futures/20261221_v1/reports_v1.py#L956) 在本轮回测中接管 Tick 清单查询。原版引擎先请求整段清单，再检查文件。V1 先按自然日查找当前 Windows 用户目录下的文件，例如 `%APPDATA%\PythonGO\ticks\SHFE\2026\05\cu2609_20260528.csv`。跨午夜可能出现周六文件，不能只看工作日。
+[LocalFirstMarket](../strategies/futures/20261221_v1/reports_v1.py#L964) 在本轮回测中接管 Tick 清单查询。原版引擎先请求整段清单，再检查文件。V1 先按自然日查找当前 Windows 用户目录下的文件，例如 `%APPDATA%\PythonGO\ticks\SHFE\2026\05\cu2609_20260528.csv`。跨午夜可能出现周六文件，不能只看工作日。
 
 假设 28、30 日已有文件，29 日缺失。程序按顺序交给引擎 28 日的本地记录、29 日的远程结果、30 日的本地记录。请求区间包含 29 日，不含 30 日。引擎继续负责解压、解析 CSV 和撮合。全部命中时不查询 Tick 清单，仍需密钥查询合约资料。
 
@@ -216,7 +216,7 @@ python -m unittest discover -s tests -v
 
 原引擎在启动时把所有候选合约的全部 Tick 保存在 play_ticks，再合并排序。此时策略还没收到第一笔行情，提前释放指标无法解决这里的内存峰值。
 
-1. [local_first](../strategies/futures/20261221_v1/reports_v1.py#L1028) 在本次运行中临时替换引擎和回放循环。订阅时检查缓存、补下载、按自然日登记文件路径。
+1. [local_first](../strategies/futures/20261221_v1/reports_v1.py#L1036) 在本次运行中临时替换引擎和回放循环。订阅时检查缓存、补下载、按自然日登记文件路径。
 2. 看到 `[V1逐日回放] 1/150` 表示开始处理第一个有文件的自然日，分母为本次有文件的日期数。daily_ticks 只解析当天各合约的文件，按时间稳定排序。相同时间保留订阅和文件顺序。
 3. DailyFrame.tick 依次更新最新报价、运行定时任务并推送行情。只有交易日变化时才结算前一交易日，最后补结算一次。夜盘跨午夜保留持仓、委托、资金和指标，不重新预热。
 4. ticks.clear() 在加载下一天前释放当天列表对 Tick 的引用。各合约最新报价、文件索引、策略状态和报告记录继续保留。运行时可能保留已分配内存供复用，任务管理器里的进程占用不一定每天回落。
