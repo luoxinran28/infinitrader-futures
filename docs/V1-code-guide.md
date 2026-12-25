@@ -1,6 +1,6 @@
 # V1 代码导读 · 从启动到一笔成交
 
-打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1105) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
+打开 [reports_v1.py 的最后几行](../strategies/futures/20261221_v1/reports_v1.py#L1173) 和 [策略类 V1](../strategies/futures/20261221_v1/strategies_v1.py#L1514)，左右并排看。第一次阅读可以跳过报告中间的 HTML 和 JavaScript，先回答两个问题。谁创建了策略实例？谁把行情交给它？
 
 | 运行方式 | 谁先执行 | 谁创建实例 | 谁送入行情 | 结果 |
 | --- | --- | --- | --- | --- |
@@ -61,7 +61,7 @@ if __name__ == "__main__":
     run_backtest(import_module("self_strategy.V1"))
 ```
 
-这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1032)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
+这里先执行括号内的导入，再把模块传给 [run_backtest(module)](../strategies/futures/20261221_v1/reports_v1.py#L1100)。`reports_v1.py` 这个名字是项目约定。你执行了它，它才是本次程序的起点。
 
 1. 读取方案，校验日期。调用策略模块的 `contracts()` 展开候选月份，构造交易所和合约一一对应的 `Params`。
 2. 创建引擎的 `Config`。用 `strategy = module.V1()` 创建策略，此时默认仍为只读。
@@ -140,5 +140,16 @@ python -m unittest discover -s tests -v
 
 - `[V1缓存目录]` 显示实际目录。只有交易所、年月、合约名和日期都匹配的非空文件才复用。零字节文件会停止回测，非空文件的内容由 SDK 解析，程序无法保证文件完整。
 - `[V1查询]` 列出缺文件的连续日期段。休市或未挂牌日期可能一直没有文件，重复运行仍可能查询这些空档。区间数不等于扣次。只使用有权使用的数据。
-- “开始处理”表示读取文件。“开始下载”表示引擎准备下载。若缺失日期返回无下载链接的错误（如 NO_AVAILABLE_ORDER），本轮停止，不生成缺失该段的报告。
-- 适配依赖当前 PythonLAB 内部的 Engine.handle_tick_file 和 market_center.get_tick_data。升级 SDK 后先检查缓存路径与查询日志。临时替换的引擎类在退出时恢复，同一进程内不要并发启动多个回测。
+- `[V1下载]` 表示准备下载缺失的文件。若缺失日期返回无下载链接的错误（如 NO_AVAILABLE_ORDER），本轮停止，不生成缺失该段的报告。
+- 适配依赖当前 PythonLAB 内部的 Engine.handle_tick_file、BacktestingFrame.tick、load_ticks 和 market_center.get_tick_data。升级 SDK 后先检查缓存路径与查询日志。临时替换的引擎类在退出时恢复，同一进程内不要并发启动多个回测。
+
+## 为什么按自然日加载、按交易日结算
+
+原引擎在启动时把所有候选合约的全部 Tick 保存在 play_ticks，再合并排序。此时策略还没收到第一笔行情，提前释放指标无法解决这里的内存峰值。
+
+1. [local_first](../strategies/futures/20261221_v1/reports_v1.py#L1014) 在本次运行中临时替换引擎和回放循环。订阅时检查缓存、补下载、按自然日登记文件路径。
+2. 看到 `[V1逐日回放] 1/150` 表示开始处理第一个有文件的自然日，分母为本次有文件的日期数。daily_ticks 只解析当天各合约的文件，按时间稳定排序。相同时间保留订阅和文件顺序。
+3. DailyFrame.tick 依次更新最新报价、运行定时任务并推送行情。只有交易日变化时才结算前一交易日，最后补结算一次。夜盘跨午夜保留持仓、委托、资金和指标，不重新预热。
+4. ticks.clear() 在加载下一天前释放当天列表对 Tick 的引用。各合约最新报价、文件索引、策略状态和报告记录继续保留。运行时可能保留已分配内存供复用，任务管理器里的进程占用不一定每天回落。
+
+单日峰值仍取决于最繁忙一天所有候选合约的 Tick 总量和解析、排序开销。若内存仍不足，记录最后一条逐日回放日志，核对该日期的 CSV 大小和 Python 进程位数。

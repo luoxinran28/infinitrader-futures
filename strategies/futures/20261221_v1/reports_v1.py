@@ -963,6 +963,9 @@ class LocalFirstMarket:
     def __getattr__(self, name):
         return getattr(self.market, name)
 
+    def tick_path(self, exchange, instrument_id, day):
+        return self.root / exchange / f"{day:%Y}" / f"{day:%m}" / f"{instrument_id}_{day:%Y%m%d}.csv"
+
     def get_tick_data(self, exchange, instrument_id, start_date, end_date):
         # 引擎按自然日保存文件，夜盘跨零点可能产生周六的 CSV，不能按工作日过滤。
         start, end = map(date.fromisoformat, (start_date, end_date))
@@ -971,8 +974,7 @@ class LocalFirstMarket:
         cursor = start
         day = start
         while day < end:
-            folder = self.root / exchange / day.strftime("%Y") / day.strftime("%m")
-            path = folder / f"{instrument_id}_{day:%Y%m%d}.csv"
+            path = self.tick_path(exchange, instrument_id, day)
             if path.exists():
                 if not path.is_file() or not path.stat().st_size:
                     raise ValueError(f"Tick 缓存无效，请检查后移走损坏文件再试 {path}")
@@ -986,7 +988,7 @@ class LocalFirstMarket:
             plan.append((cursor, end))
 
         print(f"[V1缓存] {exchange}:{instrument_id} 本地 {hits} 个文件，待查 {len(plan) - hits} 段")
-        # 按时间顺序交还 SDK。仅提供 date 的本地条目会被原 handle_tick_file 直接读取。
+        # 按时间顺序交还 SDK。本地条目只需日期。
         for left, right in plan:
             if right is None:
                 yield {"date": left.isoformat()}
@@ -1012,6 +1014,7 @@ class LocalFirstMarket:
 @contextmanager
 def local_first(engine):
     """只在本次 PythonLAB run 期间替换引擎构造器，不修改安装目录。"""
+    original_frame = engine.BacktestingFrame
     original = engine.Engine
     if not hasattr(original, "handle_tick_file"):
         raise RuntimeError("PythonLAB 引擎版本不兼容，已停止以避免全量请求")
@@ -1020,13 +1023,78 @@ def local_first(engine):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             self.market_center = LocalFirstMarket(self.market_center, self.config.cache_dir)
+            self.files = {}
             print("[V1缓存目录]", self.market_center.root)
 
+        def handle_tick_file(self, exchange, instrument_id):
+            """订阅阶段只下载缺口、登记文件，不解析半年行情。"""
+            self.set_instrument_data(exchange, instrument_id)
+            market = self.market_center
+            rows = market.get_tick_data(
+                exchange, instrument_id, self.tick_start_date, self.tick_end_date
+            )
+            for row in rows:
+                day = row["date"]
+                path = market.tick_path(exchange, instrument_id, date.fromisoformat(day))
+                if not path.exists() and row.get("url"):
+                    print("[V1下载]", instrument_id, day)
+                    engine.save_zip_stream(row["url"], self.config.cache_dir)
+                if not path.is_file() or not path.stat().st_size:
+                    raise ValueError(f"Tick 文件缺失或为空 {path}")
+                self.files.setdefault(day, []).append((exchange, instrument_id, path))
+                # SDK 用 play_ticks 判断订阅状态。这里只保存文件路径，退订时仍可移除。
+                self.play_ticks.setdefault(instrument_id, []).append(path)
+
+        def daily_ticks(self, day):
+            ticks = []
+            for exchange, code, path in self.files[day]:
+                if code in self.play_ticks:
+                    ticks.extend(engine.load_ticks(exchange=exchange, path=str(path), natural_day=day))
+            # 与 SDK 全量排序一致，同时间戳保留合约订阅顺序和文件内顺序。
+            ticks.sort(key=lambda tick: tick.datetime)
+            return ticks
+
+    class DailyFrame(original_frame):
+        async def tick(self):
+            """自然日只控制内存窗口。交易日、账户、策略和调度器跨文件连续运行。"""
+            lab = self.engine
+            lab.strategy = self.strategy
+            scheduler = engine.Scheduler("PythonGO")
+            trading_day = None
+            last_time = None
+            for index, day in enumerate(sorted(lab.files), 1):
+                print(f"[V1逐日回放] {index}/{len(lab.files)} {day}", flush=True)
+                ticks = lab.daily_ticks(day)
+                if not ticks:
+                    continue
+                if last_time and ticks[0].datetime < last_time:
+                    raise ValueError(f"Tick 文件跨日时间倒序 {day}，请检查缓存和系统时区")
+                last_time = ticks[-1].datetime
+                for tick in ticks:
+                    if tick.instrument_id not in lab.play_ticks:
+                        continue
+                    if trading_day != tick.trading_day:
+                        if trading_day:
+                            self.record_daily_result(trading_day)
+                        trading_day = tick.trading_day
+                        self.backtesting_result.trading_days.append(trading_day)
+                    lab.current_ticks[tick.instrument_id] = tick
+                    scheduler.scheduler.run_pending_jobs(tick.datetime)
+                    self.strategy.on_tick(tick.copy())
+                # 在下一次 load_ticks 前释放这一天的列表，仅保留各合约最新报价。
+                ticks.clear()
+            if not trading_day:
+                raise ValueError("没有可用于回测的 Tick 数据")
+            self.record_daily_result(trading_day)
+            self.finish()
+
+    engine.BacktestingFrame = DailyFrame
     engine.Engine = LocalEngine
     try:
         yield
     finally:
         engine.Engine = original
+        engine.BacktestingFrame = original_frame
 
 
 def run_backtest(module):

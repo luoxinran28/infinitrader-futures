@@ -1,5 +1,6 @@
 """不连接账户和行情服务。用与 PythonGO v2 同名的字段驱动真实策略回调。"""
 
+import asyncio
 import contextlib
 import importlib
 import io
@@ -10,6 +11,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,12 +167,81 @@ class CacheTests(unittest.TestCase):
                 inner.market_center = self.remote
                 inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
 
-        engine = SimpleNamespace(Engine=Engine)
+        engine = SimpleNamespace(Engine=Engine, BacktestingFrame=object)
         self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}]
         with self.assertRaisesRegex(RuntimeError, "NO_AVAILABLE_ORDER"), reporting.local_first(engine):
             self.market = engine.Engine().market_center
             self.rows()
         self.assertIs(engine.Engine, Engine)
+
+    def test_daily_replay_releases_ticks_and_keeps_trading_day(self):
+        class Engine(EngineStub):
+            def __init__(inner):
+                inner.market_center = self.remote
+                inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
+                inner.play_ticks, inner.current_ticks = {}, {}
+                inner.tick_start_date, inner.tick_end_date = "2026-05-29", "2026-05-31"
+
+            def set_instrument_data(self, exchange, instrument_id):
+                pass
+
+        class Tick:
+            def __init__(self, code, day, hour):
+                self.instrument_id = code
+                self.datetime = datetime.fromisoformat(day).replace(hour=hour)
+                self.trading_day = "20260529" if hour == 9 else "20260601"
+
+            def copy(self):
+                return (self.datetime.hour, self.instrument_id)
+
+        codes = ("cu2609", "au2612")
+        for day in ("20260529", "20260530"):
+            for code in codes:
+                path = self.market.tick_path("SHFE", code, datetime.strptime(day, "%Y%m%d"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("test")
+        events, refs = [], []
+
+        def load(exchange, path, natural_day):
+            code = Path(path).name.split("_")[0]
+            if natural_day == "2026-05-30":
+                self.assertTrue(all(ref() is None for ref in refs))
+                return [Tick(code, natural_day, 1)]
+            early = Tick(code, natural_day, 9)
+            refs.append(weakref.ref(early))
+            return [Tick(code, natural_day, 21), early]
+
+        sdk = SimpleNamespace(
+            Engine=Engine, BacktestingFrame=object, load_ticks=Mock(side_effect=load), Scheduler=Mock()
+        )
+        with reporting.local_first(sdk):
+            frame = sdk.BacktestingFrame()
+            frame.engine = sdk.Engine()
+            frame.strategy = SimpleNamespace(on_tick=events.append)
+            frame.record_daily_result = events.append
+            frame.finish = Mock()
+            frame.backtesting_result = SimpleNamespace(trading_days=[])
+            for code in codes:
+                frame.engine.handle_tick_file("SHFE", code)
+            sdk.load_ticks.assert_not_called()
+            asyncio.run(frame.tick())
+            frame.finish.assert_called_once()
+            self.assertEqual(frame.backtesting_result.trading_days, ["20260529", "20260601"])
+            self.assertEqual(
+                events,
+                [
+                    (9, codes[0]),
+                    (9, codes[1]),
+                    "20260529",
+                    (21, codes[0]),
+                    (21, codes[1]),
+                    (1, codes[0]),
+                    (1, codes[1]),
+                    "20260601",
+                ],
+            )
+            self.remote.get_tick_data.assert_not_called()
+        self.assertIs(sdk.BacktestingFrame, object)
 
 
 class StrategyTests(unittest.TestCase):
@@ -348,7 +419,7 @@ class StrategyTests(unittest.TestCase):
         calls = {}
         modules = {
             "pythongo.backtesting.engine": SimpleNamespace(
-                Engine=EngineStub, run=lambda **kw: calls.update(kw)
+                Engine=EngineStub, BacktestingFrame=object, run=lambda **kw: calls.update(kw)
             ),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
@@ -551,7 +622,9 @@ class StrategyTests(unittest.TestCase):
             "pythongo": SimpleNamespace(),
             "pythongo.base": base,
             "reports_v1": None,
-            "pythongo.backtesting.engine": SimpleNamespace(Engine=EngineStub, run=Mock()),
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, BacktestingFrame=object, run=Mock()
+            ),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (
@@ -613,7 +686,9 @@ class StrategyTests(unittest.TestCase):
             strategy_cls.on_stop()
 
         modules = {
-            "pythongo.backtesting.engine": SimpleNamespace(Engine=EngineStub, run=replay),
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, BacktestingFrame=object, run=replay
+            ),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (
