@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+# 这里定义参数，不启动引擎。策略和报告按同一模块名 configs_v1 导入它。
+# 在一次回测进程中，两边引用同一个 CONFIG 字典。另开的客户端有自己的内存。
 # 一、回测设置。交易日区间左闭右开，回放提前开始，只预热不交易。
 REPLAY_FROM = "2026-05-18"
 START = "2026-06-22"
@@ -41,6 +43,7 @@ PRODUCTS = {
     "jd": Product("DCE", "eggs", "", 10, 1, SEASONAL_MONTHS),
 }
 
+# CONFIG 是策略参数字典。reports_v1.py 还会从中选取费率等字段构造引擎的 Config 对象。
 CONFIG = {
     "capital": 1_000_000,
     "holdings_throttle_min": 5,  # 客户端定时输出间隔。收到持仓或委托变化时立即刷新。

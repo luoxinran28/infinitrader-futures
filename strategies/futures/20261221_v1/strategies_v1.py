@@ -1510,6 +1510,7 @@ class Params(BaseParams):
     investor_id: str = Field(default="", title="只读账号（空取第一个）")
 
 
+# PythonGO 加载 self_strategy/V1.py 时按文件名查找 V1 类。创建实例后，平台负责调用回调。
 class V1(BaseStrategy):
     """V1 商品期货双向波段。客户端只读，历史回测请在 pyStrategy 运行脚本。"""
 
@@ -1518,6 +1519,7 @@ class V1(BaseStrategy):
         self.params_map = Params()
         self.state_map = BaseState()
         self.portfolio = Portfolio()
+        # 两端创建实例时都从只读开始。仅回测入口在交给引擎前把这个实例切到模拟模式。
         self.backtest_enabled = False
         self.started = self.reported = False
         self.monitor = None
@@ -1532,6 +1534,7 @@ class V1(BaseStrategy):
             raise RuntimeError("不能重复启动同一个回测或正在运行的实例")
         if not self.backtest_enabled:
             self.monitor = ClientMonitor(self)
+            # 先用历史分钟线预热，再让父类启动实时订阅。预热阶段不输出实时信号。
             self.monitor.prepare()
         super().on_start()
         self.started = True
@@ -1559,10 +1562,12 @@ class V1(BaseStrategy):
         if self.reported:
             return
         super().on_tick(tick)
+        # 第一条路径看 ClientMonitor.on_bar，输出观察提示后结束，不进入下方模拟委托流程。
         if not self.backtest_enabled:
             if self.monitor:
                 self.monitor.on_tick(tick)
             return
+        # 第二条路径看 Portfolio.ingest。跨分钟时先结算上一分钟，再用新报价检查委托。
         codes = self.portfolio.ingest(tick)
         for code in codes:
             self.manage(code, code == tick.instrument_id)
@@ -1775,6 +1780,7 @@ class V1(BaseStrategy):
         if trade.trade_id:
             self.seen_trades.add(identity)
         fee = request.spec.fee * trade.volume / 2
+        # 委托可能只成交一部分。按本次去重后的成交量记账，报告里的买卖点也取自这里。
         self.portfolio.book.fill(request, trade.volume, trade.price, fee, self.portfolio.now)
         self.portfolio.revalue()
         if request.done == request.qty or request.expected is not None:
@@ -1797,6 +1803,8 @@ class V1(BaseStrategy):
 
 
 if __name__ == "__main__":
+    # 仅供三个源文件同级、直接运行 strategies_v1.py 的回测布局。
+    # PythonGO 和 reports_v1.py 都以模块方式加载策略，所以都会跳过这段。
     import sys
 
     from reports_v1 import run_backtest

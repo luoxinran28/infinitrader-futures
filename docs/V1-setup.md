@@ -23,6 +23,8 @@ python -c "from pythongo.base import BaseStrategy; from pythongo.backtesting.eng
 
 ## 部署文件
 
+想了解为什么策略文件要改名、两个入口如何读取同一份配置，请看 [V1 代码导读](V1-code-guide.md)。
+
 将仓库 `strategies/futures/20261221_v1/` 下的三个文件按以下布局放置，仅将 `strategies_v1.py` 另存为 `V1.py`。请先备份 Windows 中自行修改过的参数。之前的单文件部署需要一次性更新，不能把新策略和旧配置混用。
 
 ```text

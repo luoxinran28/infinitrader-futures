@@ -3,8 +3,10 @@
 import json
 import os
 from collections import Counter
-from datetime import date, datetime
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from getpass import getpass
+from importlib import import_module
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -951,13 +953,91 @@ render();
 </script></body></html>"""
 
 
+class LocalFirstMarket:
+    """只拆分 Tick 清单请求，合约信息等其他接口仍使用原行情中心。"""
+
+    def __init__(self, market, cache_dir):
+        self.market = market
+        self.root = Path(cache_dir) / "ticks"
+
+    def __getattr__(self, name):
+        return getattr(self.market, name)
+
+    def get_tick_data(self, exchange, instrument_id, start_date, end_date):
+        # 引擎按自然日保存文件，夜盘跨零点可能产生周六的 CSV，不能按工作日过滤。
+        start, end = map(date.fromisoformat, (start_date, end_date))
+        plan = []
+        hits = 0
+        cursor = start
+        day = start
+        while day < end:
+            folder = self.root / exchange / day.strftime("%Y") / day.strftime("%m")
+            path = folder / f"{instrument_id}_{day:%Y%m%d}.csv"
+            if path.exists():
+                if not path.is_file() or not path.stat().st_size:
+                    raise ValueError(f"Tick 缓存无效，请检查后移走损坏文件再试 {path}")
+                if cursor < day:
+                    plan.append((cursor, day))
+                plan.append((day, None))
+                hits += 1
+                cursor = day + timedelta(days=1)
+            day += timedelta(days=1)
+        if cursor < end:
+            plan.append((cursor, end))
+
+        print(f"[V1缓存] {exchange}:{instrument_id} 本地 {hits} 个文件，待查 {len(plan) - hits} 段")
+        # 按时间顺序交还 SDK。仅提供 date 的本地条目会被原 handle_tick_file 直接读取。
+        for left, right in plan:
+            if right is None:
+                yield {"date": left.isoformat()}
+                continue
+            print(f"[V1查询] {instrument_id} {left} 至 {right}（不含结束日）")
+            rows = self.market.get_tick_data(
+                exchange=exchange,
+                instrument_id=instrument_id,
+                start_date=left.isoformat(),
+                end_date=right.isoformat(),
+            )
+            for row in sorted(rows, key=lambda r: r["date"]):
+                if not left <= date.fromisoformat(row["date"]) < right:
+                    raise ValueError(f"Tick 返回日期超出请求区间 {instrument_id} {row['date']}")
+                if not row.get("url"):
+                    raise RuntimeError(
+                        f"Tick 下载失败 {exchange}:{instrument_id} {row['date']} "
+                        f"{row.get('hint')}，停止回测以免缺数据"
+                    )
+                yield row
+
+
+@contextmanager
+def local_first(engine):
+    """只在本次 PythonLAB run 期间替换引擎构造器，不修改安装目录。"""
+    original = engine.Engine
+    if not hasattr(original, "handle_tick_file"):
+        raise RuntimeError("PythonLAB 引擎版本不兼容，已停止以避免全量请求")
+
+    class LocalEngine(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.market_center = LocalFirstMarket(self.market_center, self.config.cache_dir)
+            print("[V1缓存目录]", self.market_center.root)
+
+    engine.Engine = LocalEngine
+    try:
+        yield
+    finally:
+        engine.Engine = original
+
+
 def run_backtest(module):
-    from pythongo.backtesting.engine import run
+    """接收策略模块，创建一次回测。初读时先看文件末尾如何传入 module。"""
+    engine = import_module("pythongo.backtesting.engine")
     from pythongo.backtesting.models import Config
 
     scenario = os.getenv("V1_CASE", "base")
     if scenario not in SCENARIOS:
         raise ValueError(f"V1_CASE 请选择 {list(SCENARIOS)}")
+    # 原地更新，使策略也能读到对照组的参数。必须在创建 V1 和模拟账本之前完成。
     CONFIG.update(SCENARIOS[scenario])
     print(
         "[V1方案]",
@@ -976,6 +1056,7 @@ def run_backtest(module):
         raise ValueError("候选月份为空或重复")
     for code in universe:
         module.contract_spec(code, START.replace("-", ""), 0, 0)
+    # Params 对应客户端参数栏。回测从候选合约自动构造两列，按位置一一对应。
     params = module.Params(
         exchange=";".join(PRODUCTS[position].exchange for position in universe.values()),
         instrument_id=";".join(universe),
@@ -998,17 +1079,22 @@ def run_backtest(module):
         save_order_details=False,
         show_progress=False,
     )
+    # module 是导入的文件模块，module.V1 是类，加括号才创建本轮策略实例。
     strategy = module.V1()
+    # 只有回测才绑定记录器并打开模拟交易分支，策略模块无需反向导入报告。
     strategy.portfolio.report = BacktestReport()
     strategy.backtest_enabled = True
-    run(
-        config=config,
-        strategy_cls=strategy,
-        strategy_params=params,
-        start_date=REPLAY_FROM,
-        end_date=END,
-        initial_capital=CONFIG["capital"],
-    )
+    # 这里的 strategy_cls 接收上面创建的实例。回放期间由引擎调用 on_start、on_tick 等。
+    with local_first(engine):
+        engine.run(
+            config=config,
+            strategy_cls=strategy,
+            strategy_params=params,
+            start_date=REPLAY_FROM,
+            end_date=END,
+            initial_capital=CONFIG["capital"],
+        )
+    # 如果 on_stop 已做过汇总，finish 会跳过重复工作。生成 HTML 要等 run 返回。
     strategy.finish()
     try:
         save_report(strategy.portfolio, scenario)
@@ -1017,6 +1103,7 @@ def run_backtest(module):
 
 
 if __name__ == "__main__":
-    from importlib import import_module
+    # 从 pyStrategy 运行 python reports_v1.py 时进入这里。仅 import 本文件不会启动回测。
 
+    # 点号表示模块层级，对应 self_strategy/V1.py。下一步读上面的 run_backtest。
     run_backtest(import_module("self_strategy.V1"))

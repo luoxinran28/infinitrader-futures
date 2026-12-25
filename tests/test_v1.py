@@ -16,6 +16,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
+class EngineStub:
+    def handle_tick_file(self):
+        pass
+
+
 class StrategyStub:
     def on_start(self):
         self.trading = True
@@ -104,6 +109,68 @@ class Simulation(f.V1):
                 price=price,
             )
         )
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.remote = Mock()
+        self.market = reporting.LocalFirstMarket(self.remote, folder.name)
+
+    def cache(self, day, content="tick"):
+        folder = self.market.root / "SHFE" / day[:4] / day[4:6]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"cu2609_{day}.csv").write_text(content)
+
+    def rows(self, start="2026-05-28", end="2026-05-31"):
+        return list(self.market.get_tick_data("SHFE", "cu2609", start, end))
+
+    def test_all_local_including_saturday(self):
+        for day in ("20260528", "20260529", "20260530"):
+            self.cache(day)
+        self.assertEqual(len(self.rows()), 3)
+        self.remote.get_tick_data.assert_not_called()
+
+    def test_only_gaps_and_order(self):
+        for day in ("20260528", "20260530", "20260601"):
+            self.cache(day)
+        self.remote.get_tick_data.side_effect = [
+            [{"date": "2026-05-29", "url": "test"}],
+            [],
+            [{"date": "2026-06-02", "url": "test"}],
+        ]
+        rows = self.rows(end="2026-06-03")
+        self.assertEqual(
+            [r["date"] for r in rows],
+            ["2026-05-28", "2026-05-29", "2026-05-30", "2026-06-01", "2026-06-02"],
+        )
+        self.assertEqual(
+            [
+                (c.kwargs["start_date"], c.kwargs["end_date"])
+                for c in self.remote.get_tick_data.call_args_list
+            ],
+            [("2026-05-29", "2026-05-30"), ("2026-05-31", "2026-06-01"), ("2026-06-02", "2026-06-03")],
+        )
+
+    def test_empty_cache_stops_before_request(self):
+        self.cache("20260530", "")
+        with self.assertRaisesRegex(ValueError, "cu2609_20260530"):
+            self.rows()
+        self.remote.get_tick_data.assert_not_called()
+
+    def test_denied_stops_and_restores_engine(self):
+        class Engine(EngineStub):
+            def __init__(inner):
+                inner.market_center = self.remote
+                inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
+
+        engine = SimpleNamespace(Engine=Engine)
+        self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}]
+        with self.assertRaisesRegex(RuntimeError, "NO_AVAILABLE_ORDER"), reporting.local_first(engine):
+            self.market = engine.Engine().market_center
+            self.rows()
+        self.assertIs(engine.Engine, Engine)
 
 
 class StrategyTests(unittest.TestCase):
@@ -280,7 +347,9 @@ class StrategyTests(unittest.TestCase):
             self.sim.on_start()
         calls = {}
         modules = {
-            "pythongo.backtesting.engine": SimpleNamespace(run=lambda **kw: calls.update(kw)),
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, run=lambda **kw: calls.update(kw)
+            ),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (
@@ -482,7 +551,7 @@ class StrategyTests(unittest.TestCase):
             "pythongo": SimpleNamespace(),
             "pythongo.base": base,
             "reports_v1": None,
-            "pythongo.backtesting.engine": SimpleNamespace(run=Mock()),
+            "pythongo.backtesting.engine": SimpleNamespace(Engine=EngineStub, run=Mock()),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (
@@ -544,7 +613,7 @@ class StrategyTests(unittest.TestCase):
             strategy_cls.on_stop()
 
         modules = {
-            "pythongo.backtesting.engine": SimpleNamespace(run=replay),
+            "pythongo.backtesting.engine": SimpleNamespace(Engine=EngineStub, run=replay),
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (

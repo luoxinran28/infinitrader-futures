@@ -2,6 +2,8 @@
 
 V1 采用三个 UTF-8 文件，PythonGO 与 PythonLAB 共用同一份策略和参数。首次部署见 [Windows 安装与加载步骤](docs/V1-setup.md)。
 
+想从源码理解程序如何运行，请看 [V1 代码导读](docs/V1-code-guide.md)。从两个入口出发，跟踪一笔行情怎样变成观察提示或模拟成交。
+
 | 仓库文件 | Windows 部署位置 | 用途 |
 | --- | --- | --- |
 | [configs_v1.py](strategies/futures/20261221_v1/configs_v1.py) | `pyStrategy/configs_v1.py` | 共用品种、日期、信号、预算及回测方案 |
@@ -21,8 +23,9 @@ V1 采用三个 UTF-8 文件，PythonGO 与 PythonLAB 共用同一份策略和�
 python reports_v1.py
 ```
 
-5. 核对控制台的 `[V1启动]`、`[V1交易日]`、`[首仓测算]`。结束后查看 `[V1统计]`、`[V1分组]`、`[V1分段]` 和 `[V1汇总]`。无交易时先排查选月、预热、停板、价差和一手预算。**不要把缺数据时的零成交当成有效回测。**
-6. 默认浏览器会打开 `[V1报告]` 后的文件。每次回测独立保存到 `pyStrategy/backtest_reports/`，文件名含版本、方案和时间。报告可离线查看，直接复制 HTML 即可分享。报告包含模拟成交和参数，请自行决定分享范围。只读客户端不生成报告。
+5. 先看 `[V1缓存目录]`、`[V1缓存]` 和 `[V1查询]`。本地已有的非空 Tick CSV 直接复用，只有缺文件的日期段才查询 Tick 清单。详见[缓存和下载日志](docs/V1-code-guide.md#pythonlab-怎样复用-tick-文件)。
+6. 核对控制台的 `[V1启动]`、`[V1交易日]`、`[首仓测算]`。结束后查看 `[V1统计]`、`[V1分组]`、`[V1分段]` 和 `[V1汇总]`。无交易时先排查选月、预热、停板、价差和一手预算。**不要把缺数据时的零成交当成有效回测。**
+7. 默认浏览器会打开 `[V1报告]` 后的文件。每次回测独立保存到 `pyStrategy/backtest_reports/`，文件名含版本、方案和时间。报告可离线查看，直接复制 HTML 即可分享。报告包含模拟成交和参数，请自行决定分享范围。只读客户端不生成报告。
 
 [官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)要求入口与 `pythongo` 同级，使用实际月份的 Tick。默认按下表配置 24 个实际月份，回测按昨日流动性及交割限制每品种选一个。按[数据额度说明](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)，请在启动前核对 QuantFair 剩余额度。含预热按 24 个合约、约 156 个工作日粗估约 3,750 合约日，实际取决于交易日、挂牌时间及已缓存数据。
 
