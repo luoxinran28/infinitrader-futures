@@ -55,7 +55,7 @@ class BacktestReport:
         direction = next(iter(hour.kinds), 0)
         # 每小时保留状态，按月筛选时也能看到上月延续的观望。
         state = side(direction) if direction else "观望"
-        self.hours[-1].extend((state, hour.direction_score))
+        self.hours[-1].extend((state, hour.direction_score, hour.scores.get(1), hour.scores.get(-1)))
         self.record_direction(day, stamp, code, state, hour, bar.close)
 
     def record_direction(self, day, stamp, code, state, hour, price):
@@ -800,7 +800,7 @@ function eventPage() {
     .map((d) => d.day);
   const legend = `<div class="readings"><b style="color:${buyColor}">▲ 买入</b><b style="color:${sellColor}">▼ 卖出</b><b style="color:${bullColor}">◆ 看多</b><b style="color:${states.观望.color}">◆ 观望</b><b style="color:${bearColor}">◆ 看空</b><span>◇ 首次状态</span>${hours.length ? "<span>━ 小时收盘价</span>" : ""}</div>`;
   const count = events.filter((e) => e.order_side).length;
-  const controls = events.length
+  const controls = events.length || hours.some((h) => h[4])
     ? `<div class="row"><button id="beforeEvent">上一点</button><strong id="eventRead" aria-live="polite"></strong><button id="afterEvent">下一点</button></div>`
     : "本段没有成交或方向变化。";
   const rows = events.map((e, i) => [
@@ -814,7 +814,7 @@ function eventPage() {
   const rule = settings ? `方向分高于 +${settings.min_score} 看多，低于 −${settings.min_score} 看空，含边界观望。` : "";
   const hint = D.legacy
     ? "旧日志没有连续小时价格。三角形为成交价，菱形是首次观察到该方向的日志时间，可能晚于实际转向或漏记。"
-    : `${directionSummary(hours)}。${rule}小点表示每小时判断，菱形标出首次判断和状态变化。开加仓还需分钟确认、报价和风控通过，按单侧分排序。退出独立判断。`;
+    : `${directionSummary(hours)}。${rule}小点表示每小时判断，菱形标出首次判断和状态变化。悬停查看当时的收盘价和评分。开加仓还需分钟确认、报价和风控通过，按单侧分排序。退出独立判断。`;
   return (
     panel(
       `${esc(contract)} · 成交 ${count} 笔　状态切换 ${events.filter((e) => e.prior).length} 次${D.legacy ? "（日志可见）" : ""}`,
@@ -861,13 +861,15 @@ function drawEvents(c) {
       at = l + ((j + 0.5) * (r - l)) / span.length;
     html += `<text x="${at}" y="344" text-anchor="middle">${date(span[j]).slice(5)}</text>`;
   }
+  const dots = [];
   if (hours.length) {
     let line = "",
       prior = -2;
-    for (const [i, [d, t, , v, state, score]] of hours.entries()) {
+    for (const [i, [d, t, , v, state, score, long, short]] of hours.entries()) {
       if (state) {
         const {y: pos, color} = states[state];
-        html += `<circle cx="${x(d,t)}" cy="${pos}" r="2" fill="${color}" opacity=".65"><title>${esc(t)} · ${states[state].name} · 方向分 ${signed(score)}</title></circle>`;
+        dots.push({time: t, side: state, price: v, direction_score: score, long, short, cx: x(d,t), cy: pos});
+        html += `<circle cx="${x(d,t)}" cy="${pos}" r="2" fill="${color}" opacity=".65"/>`;
       }
       const start = order.get(d) > prior + 1;
       if (start && (!hours[i+1] || order.get(hours[i+1][0]) > order.get(d)+1)) {
@@ -893,30 +895,58 @@ function drawEvents(c) {
   });
   svg.setAttribute("viewBox", `0 0 ${w} 354`);
   svg.innerHTML = html + '<g id="eventTip" pointer-events="none"></g>';
-  if (!events.length) return;
-  function focusPoint(i) {
-    eventIndex = Math.max(0, Math.min(events.length - 1, i));
-    const e = events[eventIndex],
-      [cx, cy] = points[eventIndex];
+  if (!events.length && !dots.length) return;
+  let selected;
+  function showPoint(e, cx, cy, label, name, prev, next) {
+    if (selected === e) return;
+    selected = e;
     const price = e.price == null ? "" : "　@ " + num(e.price);
     $("eventRead").innerHTML =
-      `${eventIndex + 1}/${events.length}　${esc(e.time)}　<span style="color:${eventColor(e)}">${esc(eventName(e))}</span>${price}　<small>${eventInfo(e)}</small>`;
+      `${label}　${esc(e.time)}　<span style="color:${eventColor(e)}">${esc(name)}</span>${price}　<small>${eventInfo(e)}</small>`;
     $("eventTip").innerHTML =
       `<path d="M${cx} 5V${bottom + 10}" stroke="${eventColor(e)}" stroke-dasharray="3 3"/><circle cx="${cx}" cy="${cy}" r="10" stroke="${eventColor(e)}" stroke-width="1.6" fill="none"/>` +
       (!e.order_side && Number.isFinite(e.price)
         ? `<circle cx="${cx}" cy="${y(e.price)}" r="4" fill="${eventColor(e)}"/>`
         : "");
-    $("beforeEvent").disabled = eventIndex === 0;
-    $("afterEvent").disabled = eventIndex === events.length - 1;
+    $("beforeEvent").disabled = prev < 0;
+    $("afterEvent").disabled = next >= events.length;
+    $("beforeEvent").onclick = () => focusPoint(prev);
+    $("afterEvent").onclick = () => focusPoint(next);
+  }
+  function focusPoint(i) {
+    eventIndex = Math.min(events.length - 1, i);
+    const e = events[eventIndex];
+    showPoint(e, ...points[eventIndex], `${eventIndex + 1}/${events.length}`, eventName(e), eventIndex - 1, eventIndex + 1);
+  }
+  function focusHour(i) {
+    const e = dots[i];
+    const next = events.findLastIndex((v) => v.time <= e.time) + 1;
+    showPoint(e, e.cx, e.cy, `小时 ${i + 1}/${dots.length}`, "持续" + states[e.side].name,
+      next - 1, next);
   }
   c.focus = focusPoint;
-  $("beforeEvent").onclick = () => focusPoint(eventIndex - 1);
-  $("afterEvent").onclick = () => focusPoint(eventIndex + 1);
-  svg.onpointerover = (e) => {
-    const g = e.target.closest("[data-point]");
+  svg.onpointermove = (event) => {
+    // 同一行的相邻小时可能只差几个像素，按距离选最近的点。
+    const {x, y} = new DOMPoint(event.clientX, event.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    if (y <= 74 && dots.length) {
+      let nearest = -1, distance = 9;
+      dots.forEach((dot, i) => {
+        const delta = Math.hypot(dot.cx - x, dot.cy - y);
+        if (delta < distance) {
+          nearest = i;
+          distance = delta;
+        }
+      });
+      if (nearest >= 0) {
+        const turn = events.findIndex((e) => !e.order_side && e.time === dots[nearest].time);
+        return turn < 0 ? focusHour(nearest) : focusPoint(turn);
+      }
+    }
+    const g = event.target.closest("[data-point]");
     if (g) focusPoint(+g.dataset.point);
   };
-  focusPoint(eventIndex);
+  if (events.length) focusPoint(eventIndex);
+  else focusHour(0);
 }
 
 function render() {

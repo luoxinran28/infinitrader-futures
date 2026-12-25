@@ -271,7 +271,7 @@ class StrategyTests(unittest.TestCase):
         self.config = patch.dict(f.CONFIG)
         self.config.start()
         self.addCleanup(self.config.stop)
-        self.reset_simulation()
+        self.reset_simulation(capital=1_000_000)
 
     def reset_simulation(self, capital=None):
         if capital is not None:
@@ -731,6 +731,10 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(report.turns[-1]["long"], 15)
         self.assertEqual(report.turns[-1]["direction_score"], -80)
         self.assertEqual([h[5] for h in report.hours if h[2] == CODE], [80, 80, 0, 80, -80, 0, 0, -80])
+        self.assertEqual(
+            [h[6:] for h in report.hours if h[2] == CODE],
+            [[75, 15], [75, 15], [45, 45], [75, 15], [15, 75], [45, 45], [45, 45], [15, 75]],
+        )
         self.assertTrue(all(len(h) == 4 for h in report.hours if h[2] != CODE))
         self.assertFalse(report.fills)
         self.portfolio.main.clear()
@@ -745,7 +749,7 @@ class StrategyTests(unittest.TestCase):
         report.record_hour("20260702", CODE, bar, hour)
         self.assertIsNone(report.turns[-1]["prior"])
         self.assertEqual(report.turns[-1]["side"], "观望")
-        self.assertEqual(report.hours[-1][4:], ["观望", 0])
+        self.assertEqual(report.hours[-1][4:], ["观望", 0, 15, 75])
 
     def test_shared_windows_layout_without_report_in_client(self):
         src = Path(f.__file__).parent
