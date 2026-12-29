@@ -15,5 +15,6 @@ __pycache__/
 instance_files/
 pythongo/
 backtest_reports/
+/reports/pdf/
 
 ticks/

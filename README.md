@@ -6,6 +6,14 @@
 - [开发与部署说明](strategies/20261229_v2/docs/code_guide_v2.md)介绍 Windows 安装、模块调用、缓存补缺、事件顺序、日志、复盘和排错。
 - [研究背景与验收结果](strategies/20261229_v2/docs/background_v2.md)列出同口径对照、逐笔核对、数据缺口和证据边界。
 
+## 导出基金路演 PDF
+
+从仓库根目录运行，替换为指定的 V2 回测 HTML。已脱敏的报告保存在 `reports/pdf/`，同名文件自动编号。[工具和使用说明](reports/roadshow/README.md)在 `reports/roadshow/`。
+
+```bash
+python3 -m reports.roadshow reports/V2_au_ru_20261229_220455_923821.html
+```
+
 ## 当前规则
 
 用上一交易日快照选主力。已收小时线方向分严格高于 +75 看多，低于 −75 看空，含边界观望。开加仓还需一分钟回调恢复或突破，同分钟按单侧分排序，先预占再用新报价复核。

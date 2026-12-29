@@ -6,3 +6,4 @@
 - Windows 部署时配置与报告保留文件名，放在 pyStrategy 根目录。策略复制到 self_strategy 并改为与策略类同名的 V1.py（小版本可用 V1_1.py）。PythonLAB 运行根目录的报告入口并导入同一份策略。PythonGO 只加载策略和配置。
 - 调整信号、撮合或预算时补多空镜像、边界及回报顺序测试。运行 python -m unittest discover -s tests -v，具备 Ruff 时再运行 ruff check strategies tests 和 ruff format --check strategies tests。
 - 区分合成验证和真实历史回测。未经明确授权不连接实盘，不提交密钥、账户快照、行情缓存或本地报告。
+- 导出基金路演 PDF 时，在根目录执行 `python3 -m reports.roadshow <指定的HTML路径>`，交付命令返回的 `reports/pdf/` 下的 PDF。工具自动脱敏并核对结果，无需把原 HTML 输入上下文或重写脚本。用法见 `reports/roadshow/README.md`。
