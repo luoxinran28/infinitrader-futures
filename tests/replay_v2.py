@@ -17,7 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 V1 = ROOT / "strategies" / "20261221_v1"
 V2 = ROOT / "strategies" / "20261229_v2"
-PLANS = ("V1原配置", "只换激进预算", "V2延迟跟踪")
+PLANS = ("V1原配置", "只换激进预算", "V2方案B")
 BUDGET = (
     "initial_margin",
     "product_margin",

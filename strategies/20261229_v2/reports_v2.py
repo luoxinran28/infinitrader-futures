@@ -102,6 +102,7 @@ class BacktestReport:
                     "qty": pos.qty,
                     "floating": floating,
                     "initial": pos.initial,
+                    "first_protected": pos.first_protected,
                     "trailing": pos.trailing,
                     "stop": pos.stop,
                 }
@@ -244,8 +245,11 @@ class BacktestReport:
                     "daily_loss",
                     "add_atr",
                     "stop_atr",
+                    "first_price_atr",
                     "trail_start_atr",
                     "trail_atr",
+                    "preclose_minutes",
+                    "preclose_loss_atr",
                     "margin",
                     "fee",
                     "slip_ticks",
@@ -372,6 +376,9 @@ $("period").textContent =
   `${date(days[0].day)} 至 ${date(last.day)}　·　${n} 个交易日　·　人民币元`;
 $("warnings").innerHTML = D.warnings.map((w) => `<div class="note">${esc(w)}</div>`).join("");
 const settings = D.settings;
+const firstProtection = (p) => p.first_protected == null ? "" : `首价保护${p.first_protected ? "已触发" : "未触发"}，`;
+const preclose = settings?.preclose_minutes == null ? "" :
+  `<br>长休市前降险　日盘及各品种夜盘收市前 ${settings.preclose_minutes} 分钟检查一次，未启动跟踪且无平减仓任务时，收盘价较首价逆向达到 ${settings.preclose_loss_atr} 倍首笔 ATR 请求全平`;
 $("method").innerHTML =
   `评估区间 [${esc(D.start)}, ${esc(D.end)})　·　按交易日归属夜盘，阴影标记 ${date(D.split)} 起的末段。分段复盘沿用同一账户与持仓。<br>
 年化按 252 个交易日复利折算，夏普采用日收益率样本标准差、无风险利率为零。日终回撤以历史日终权益高点为准，盘中回撤以历次估值高点为准，两者均含初始资金。<br>
@@ -379,7 +386,7 @@ ${settings ? `本次参数　方向分门槛 ±${settings.min_score}　·　保�
 保证金占权益上限　首仓 ${pct(settings.initial_margin)}　·　单品种累计 ${pct(settings.product_margin)}　·　组合 ${pct(settings.portfolio_margin)}　·　至少留存现金 ${pct(settings.cash_reserve)}<br>
 止损风险占权益上限　单品种 ${pct(settings.product_risk)}　·　产业链 ${pct(settings.chain_risk)}　·　组合 ${pct(settings.portfolio_risk)}<br>
 账户控制　日亏达到 ${pct(settings.daily_loss)} 当天暂停开加仓　·　保证金或止损风险超限时暂停开加仓　·　权益回撤仅供复盘<br>
-持仓保护　初始 ${settings.stop_atr} ATR　·　启动 ${settings.trail_start_atr} 倍首笔 ATR　·　跟踪 ${settings.trail_atr} 倍最新有效小时 ATR　·　加仓间距 ${settings.add_atr} ATR　·　最多加仓 ${settings.max_adds} 次` : "历史日志复盘，参数以原始回测为准。"}`;
+持仓保护　初始 ${settings.stop_atr} ATR　·　${settings.first_price_atr == null ? "" : `顺向 ${settings.first_price_atr} 倍首笔 ATR 保护首价　·　`}启动跟踪 ${settings.trail_start_atr} 倍首笔 ATR　·　跟踪距离 ${settings.trail_atr} 倍最新有效小时 ATR　·　加仓间距 ${settings.add_atr} ATR　·　最多加仓 ${settings.max_adds} 次${preclose}` : "历史日志复盘，参数以原始回测为准。"}`;
 function panel(title, body, note = "") {
   return `<section><h2>${title}</h2>${body}${note ? `<p class="muted">${note}</p>` : ""}</section>`;
 }
@@ -500,7 +507,7 @@ function select(i) {
     $("detail").textContent =
       `${date(d.day)}　权益 ${num(d.equity)}　当日 ${signed(d.pnl)}　日终回撤 ${pct(d.drawdown)}　保证金 ${num(d.margin)}　持仓 ${d.holdings.map((p) =>
         p.code + p.side + p.qty + "手" + (p.floating == null ? "" : " 浮盈亏 " + signed(p.floating)) +
-        (p.stop == null ? "" : `（初始 ${p.initial}，移动${p.trailing ? "已启动" : "未启动"}，保护价 ${p.stop}）`)
+        (p.stop == null ? "" : `（初始 ${p.initial}，${firstProtection(p)}移动${p.trailing ? "已启动" : "未启动"}，保护价 ${p.stop}）`)
       ).join("、") || "无"}　待处理委托 ${d.pending.length} 笔`;
   }
   if ($("leader")) $("leader").textContent = "当日候选主力　" + (days[i].leaders[product] || "—");
@@ -800,7 +807,7 @@ function showFills(i) {
   $("fills").innerHTML =
     `<h2>${esc(t.code)} · ${esc(t.side)}　成交明细</h2>` + protection +
     table(
-      ["编号", "时间 / 交易日", "操作", "原因", "手数", "成交价", "成交前回撤", "费用", "余仓", "移动止损", "保护价", "有利极值", "方向分", "排序分", "委托 ATR", "手数限制"],
+      ["编号", "时间 / 交易日", "操作", "原因", "手数", "成交价", "成交前回撤", "费用", "余仓", "首价保护", "移动止损", "保护价", "有利极值", "方向分", "排序分", "委托 ATR", "手数限制"],
       t.fills.map((e) => [
         esc(e.ref),
         esc(e.time.slice(5)) + "<br><small>" + date(e.day) + "</small>",
@@ -811,6 +818,7 @@ function showFills(i) {
         pct(e.dd_before),
         num(e.fee),
         e.left,
+        e.first_protected == null ? "—" : e.first_protected ? "已触发" : "未触发",
         e.trailing == null ? "—" : e.trailing ? "已启动" : "未启动",
         e.stop ?? "—",
         e.extreme ?? "—",
@@ -848,7 +856,7 @@ function eventInfo(e) {
   if (e.order_side) return `${e.qty} 手 · ${esc(e.reason)} · ${esc(e.ref)}`
     + (e.direction_score == null ? "" : ` · 方向分 ${signed(e.direction_score)}`)
     + (e.score == null ? "" : ` · 排序分 ${e.score}`)
-    + (e.stop == null ? "" : ` · 初始保护 ${e.initial} · 移动${e.trailing ? "已启动" : "未启动"} · 保护价 ${e.stop}`);
+    + (e.stop == null ? "" : ` · 初始保护 ${e.initial} · ${firstProtection(e)}移动${e.trailing ? "已启动" : "未启动"} · 保护价 ${e.stop}`);
   if (D.legacy) return "日志中观察到的方向";
   const note = e.side === "观望" ? " · 暂停开仓和加仓" : "";
   return `方向分 ${signed(e.direction_score)} · 多头 ${e.long ?? "—"} 分 · 空头 ${e.short ?? "—"} 分${note}`;
@@ -1091,13 +1099,16 @@ render();
 
 def run_backtest(module):
     """接收策略模块，创建一次回测。初读时先看文件末尾如何传入 module。"""
+    module.validate_protection()
     engine = import_module("pythongo.backtesting.engine")
     from pythongo.backtesting.models import Config
 
     print(
         f"[V2参数] 初始权益{CONFIG['capital']}元 方向分门槛±{CONFIG['min_score']} "
         f"保证金率{CONFIG['margin']:.2%} 双边费{CONFIG['fee']}元/手 每边预留{CONFIG['slip_ticks']}跳 "
-        f"初始保护{CONFIG['stop_atr']} ATR 启动{CONFIG['trail_start_atr']} ATR 跟踪{CONFIG['trail_atr']} ATR"
+        f"初始保护{CONFIG['stop_atr']} ATR 首价保护{CONFIG['first_price_atr']} ATR "
+        f"启动跟踪{CONFIG['trail_start_atr']} ATR 跟踪距离{CONFIG['trail_atr']} ATR "
+        f"长休市前{CONFIG['preclose_minutes']}分钟逆向{CONFIG['preclose_loss_atr']} ATR降险"
     )
     dates = [date.fromisoformat(value) for value in (REPLAY_FROM, START, OUT_OF_SAMPLE, END)]
     if not dates[0] <= dates[1] < dates[2] < dates[3]:

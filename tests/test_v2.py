@@ -472,7 +472,7 @@ class ReplayTests(unittest.TestCase):
         result = self.replay("--four")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-        normal, stress = [row for row in rows if row["方案"] == "V2延迟跟踪"]
+        normal, stress = [row for row in rows if row["方案"] == "V2方案B"]
         for row in (normal, stress):
             self.assertEqual((row["交易日"], row["有效主力小时"], row["方向切换"]), (4, 48, 8))
             self.assertEqual((row["首仓"], row["持仓"]), (4, []))
@@ -545,8 +545,11 @@ class StrategyTests(unittest.TestCase):
             "portfolio_risk": 0.04,
             "daily_loss": 0.015,
             "stop_atr": 2,
+            "first_price_atr": 1.25,
             "trail_start_atr": 2,
             "trail_atr": 2.5,
+            "preclose_minutes": 5,
+            "preclose_loss_atr": 0.75,
             "add_atr": 0.5,
             "max_adds": 2,
             "min_score": 75,
@@ -563,20 +566,33 @@ class StrategyTests(unittest.TestCase):
             b.fill(b.request(self.s, d, 1, 100, "REV", None, 2, T), 1, 100 + d, 2, T)
             self.assertEqual(b.equity + 6, b.cash)
 
-    def test_first_fill_and_activation_at_two_atr(self):
+    def test_first_price_then_trailing_cannot_loosen_stop(self):
         for d in f.DIRECTIONS:
             p = self.position(d)
             initial = 100 - 4 * d
             self.assertEqual((p.first_price, p.first_atr, p.initial, p.stop), (100, 2, initial, initial))
+            p.trail(100 + 2 * d, 0.1)
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (False, False, initial))
             p.trail(100 + 3 * d, 0.1)
-            self.assertFalse(p.trailing)
-            self.assertEqual((p.extreme, p.stop), (100 + 3 * d, initial))
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (True, False, 100))
             p.trail(100 + 4 * d, 2)
-            self.assertTrue(p.trailing)
-            self.assertEqual(p.stop, 100 - d)
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (True, True, 100))
             self.assertIsNone(p.target)
-            p.trail(100 - d, 1)
-            self.assertEqual((p.reason, p.target, p.stop), ("TS", 0, 100 - d))
+            p.trail(100, 0.1)  # 优先查旧线，不能用本笔骤降的 ATR 改写退出原因。
+            self.assertEqual((p.reason, p.target, p.stop), ("FP", 0, 100))
+
+    def test_first_price_uses_first_fill_and_original_atr(self):
+        for d in f.DIRECTIONS:
+            p = self.position(d, atr=4, qty=2)
+            p.increase(0, 2, 100 + 2 * d, 4)
+            p.increase(1, 1, 100 + 3 * d, 8)
+            self.assertNotEqual(p.avg, p.first_price)
+            p.trail(100 + 4 * d, 1)
+            self.assertEqual((p.first_protected, p.stop), (False, 100 - 8 * d))
+            p.trail(100 + 5 * d, 10)
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (True, False, 100))
+            p.trail(100 - 2 * d, 10)
+            self.assertEqual((p.reason, p.target, p.mark), ("FP", 0, 100 - 2 * d))
 
     def test_gold_activation_at_exact_tick(self):
         gold = f.contract_spec("au2610", "20260701", 1, 2000)
@@ -587,19 +603,26 @@ class StrategyTests(unittest.TestCase):
             self.assertFalse(p.trailing)
             p.trail(900 + d * 0.04, 0.02)
             self.assertTrue(p.trailing)
-            self.assertEqual(p.stop, round(900 - d * 0.02, 2))
+            self.assertEqual(p.stop, 900)
 
     def test_fractional_tick_boundary_for_activation_and_add(self):
         gold = f.contract_spec("au2610", "20260701", 1, 2000)
         for d, base, reached in ((1, 900.08, 900.16), (-1, 900.02, 899.94)):
             before = round(reached - d * gold.tick, 2)
+            p = f.Position(gold, d, base, 0.064)
+            p.increase(0, 1, base, 0.064)
+            p.trail(before, 0.01)
+            self.assertFalse(p.first_protected)
+            p.trail(reached, 0.5)
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (True, False, base))
+
             p = f.Position(gold, d, base, 0.04)
             p.increase(0, 4, base, 0.04)
             p.trail(before, 0.04)
             self.assertFalse(p.trailing)
             p.trail(reached, 0.04)
             self.assertTrue(p.trailing)
-            self.assertEqual(p.stop, round(base - d * gold.tick, 2))
+            self.assertEqual(p.stop, base)
 
             # 上一批实成价距计划价 0.08，恰好是该批委托 ATR 的一半。
             first = base - d * 2
@@ -613,6 +636,7 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(f.order_size(gold, d, reached, 0.16, budget, p), (1, "OK"))
 
     def test_old_line_first_and_sl_until_it_moves(self):
+        f.CONFIG["first_price_atr"] = 3  # 自定义更晚的首价保护，跟踪已经启动仍可能是初始线。
         for d in f.DIRECTIONS:
             for started in (False, True):
                 p = self.position(d)
@@ -626,19 +650,19 @@ class StrategyTests(unittest.TestCase):
     def test_rounding_and_shrinking_atr_can_trigger_immediately(self):
         for d in f.DIRECTIONS:
             p = self.position(d)
-            p.trail(100 + 4 * d, 2.1)  # 候选 98.75 或 101.25，向保护外侧取整。
-            self.assertEqual(p.stop, 100 - 2 * d)
-            p.trail(100 + 5 * d, 6)
-            self.assertEqual((p.stop, p.extreme), (100 - 2 * d, 100 + 5 * d))
-            p.trail(100 + d, 1.2)
-            self.assertEqual((p.stop, p.reason, p.target), (100 + 2 * d, "TS", 0))
+            p.trail(100 + 8 * d, 2.1)  # 候选 102.75 或 97.25，向保护外侧取整。
+            self.assertEqual((p.first_protected, p.trailing, p.stop), (True, True, 100 + 2 * d))
+            p.trail(100 + 9 * d, 6)
+            self.assertEqual((p.stop, p.extreme), (100 + 2 * d, 100 + 9 * d))
+            p.trail(100 + 5 * d, 1.2)
+            self.assertEqual((p.stop, p.reason, p.target), (100 + 6 * d, "TS", 0))
             gold = f.contract_spec("au2610", "20260701", 1, 2000)
             p = f.Position(gold, d, 100, 0.02)
-            p.trail(100 + 0.06 * d, 0.03)
-            self.assertEqual(p.stop, round(100 - 0.02 * d, 2))
+            p.trail(100 + 0.10 * d, 0.03)
+            self.assertEqual(p.stop, round(100 + 0.02 * d, 2))
 
     def test_independent_stop_start_and_trail_parameters(self):
-        f.CONFIG.update(stop_atr=1.5, trail_start_atr=3, trail_atr=1)
+        f.CONFIG.update(stop_atr=1.5, first_price_atr=2.75, trail_start_atr=3, trail_atr=1)
         for d in f.DIRECTIONS:
             p = self.position(d)
             p.trail(100 + 5 * d, 1)
@@ -648,6 +672,205 @@ class StrategyTests(unittest.TestCase):
             p.trail(100 + 7 * d, None)
             self.assertEqual(p.stop, 100 + 4 * d)
             self.assertEqual(p.first_atr, 2)
+
+    def test_protection_parameters_checked_before_accessing_sdk(self):
+        invalid = (0, -1, float("inf"), float("nan"), True, "1.25")
+        for key, values in (
+            ("first_price_atr", invalid),
+            ("preclose_loss_atr", invalid),
+            ("preclose_minutes", (0, -1, 90, 5.0, True, None)),
+        ):
+            for value in values:
+                with self.subTest(key=key, value=value), patch.dict(f.CONFIG, {key: value}):
+                    with self.assertRaisesRegex(ValueError, key):
+                        Simulation()
+                    with self.assertRaisesRegex(ValueError, key):
+                        reporting.run_backtest(f)
+        with patch.dict(f.CONFIG, preclose_minutes=10, preclose_loss_atr=1, trail_start_atr=0):
+            f.validate_protection()
+            self.assertTrue(f._preclose(T.replace(hour=2, minute=20), "0230"))
+            self.assertFalse(f._preclose(T.replace(hour=2, minute=25), "0230"))
+            self.assertTrue(f._preclose(T.replace(hour=23, minute=55), "0005"))
+
+    def test_preclose_only_at_session_end_and_at_first_atr_threshold(self):
+        sessions = {"au2610": (2, 25), "ru2609": (22, 55), "jd2609": None, CODE: (22, 55)}
+        for d in f.DIRECTIONS:
+            hour = f.Trend(T, 1000, 1000, 50, d, d, 20, 0, {}, {}, {}, 0)
+            for code, night in sessions.items():
+                spec = f.contract_spec(code, "20260701", 50, 2000)
+                for hm in ((10, 10), (11, 25), (14, 54), (14, 55), (14, 56), (22, 55), (2, 25)):
+                    with self.subTest(d=d, code=code, hm=hm):
+                        p = f.Position(spec, d, 1000, 4 * spec.tick)
+                        p.increase(0, 2, 1000, 4 * spec.tick)
+                        p.increase(0, 2, 1000 + 2 * d * spec.tick, 4 * spec.tick)
+                        stamp = T.replace(hour=hm[0], minute=hm[1])
+                        close = round(1000 - 3 * d * spec.tick, 2)
+                        bar = f.Bar(stamp, 1000, max(1000, close), min(1000, close), close, 1, 1)
+                        # 逆向两跳时，距均价已达三跳，距首价仍差一跳。盘中高低点不触发。
+                        p.review(hour, [bar._replace(close=round(close + d * spec.tick, 2))])
+                        self.assertIsNone(p.target)
+                        p.review(hour, [bar])
+                        if hm == (14, 55) or hm == night:
+                            self.assertEqual((p.target, p.reason, p.qty), (0, "GB", 4))
+                        else:
+                            self.assertIsNone(p.target)
+
+    def test_preclose_preserves_exit_priority_and_skips_trailing(self):
+        stamp = T.replace(hour=14, minute=55)
+        for d in f.DIRECTIONS:
+            hour = f.Trend(T, 100 - d, 100, 2, -d, d, 20, 0, {}, {}, {}, 0)
+            bars = [f.Bar(stamp - i * M, 100, 101, 99, 100, 1, 1) for i in range(5, 0, -1)]
+            bars.append(f.Bar(stamp, 100, 103, 97, 100 - 3 * d, 1, 1))
+            p = self.position(d, atr=4)
+            p.review(None, bars)
+            p.review(hour, [])
+            self.assertIsNone(p.target)
+            p.increase(1, 2, 100 + d, 4)
+            p.review(hour, bars)
+            self.assertEqual((p.target, p.reason), (6, "RED"))
+            p.review(hour, bars)
+            self.assertEqual((p.target, p.reason), (6, "RED"))
+            p.review(hour._replace(time=T + 60 * M), bars)
+            self.assertEqual((p.target, p.reason), (0, "TF"))
+            p = self.position(d, atr=4)
+            p.review(hour._replace(s10=-d), bars)
+            self.assertEqual((p.target, p.reason), (0, "REV"))
+            p = self.position(d, atr=4)
+            p.trail(p.initial, 4)
+            p.review(hour, bars)
+            self.assertEqual((p.target, p.reason), (0, "SL"))
+            p = self.position(d, atr=4)
+            p.trail(100 + 8 * d, 4)
+            p.review(hour, bars)
+            self.assertTrue(p.trailing)
+            self.assertIsNone(p.target)
+            p.trail(bars[-1].close, 4)
+            self.assertEqual((p.target, p.reason), (0, "FP"))
+            with patch.dict(f.CONFIG, preclose_loss_atr=1):
+                p = self.position(d, atr=4)
+                p.review(hour, bars)
+                self.assertIsNone(p.target)
+                p.review(hour, [bars[-1]._replace(close=100 - 4 * d)])
+                self.assertEqual((p.target, p.reason), (0, "GB"))
+
+    def test_preclose_waits_for_fresh_quote_and_partial_execution(self):
+        stamp = T.replace(hour=14, minute=55)
+        second = timedelta(seconds=1)
+        for d in f.DIRECTIONS:
+            for terminal_first in (True, False):
+                self.reset_simulation()
+                sim = self.sim
+                sim.on_tick(tick(stamp - M))
+                sim.submit(self.b.request(self.s, d, 3, 1000, "B", 0, 4, stamp - M))
+                sim.fill(1, 3, 1000)
+                pos = self.b.positions[CODE]
+                series = self.portfolio.markets[CODE].series
+                series.hour = f.Trend(T, 1000, 1000, 10, d, d, 20, 0, {}, {}, {}, 0)
+                sim.on_tick(tick(stamp - second, 1000 - 3 * d))
+                self.assertIsNone(pos.target)
+                sim.on_tick(tick(stamp, code="p2701"))  # 其他月份只封线，不能用旧报价。
+                self.assertEqual((pos.target, pos.reason, pos.qty), (0, "GB", 3))
+                sim.on_tick(tick(stamp + second, bid_price1=0, ask_price1=0))
+                self.assertEqual(len(sim.orders), 1)
+                sim.on_tick(tick(stamp + 2 * second, 1000 + d))
+                order = sim.by_id[2]
+                self.assertEqual((order.reason, order.qty, order.price), ("GB", 3, 1000 - d))
+                done = SimpleNamespace(
+                    order_id=2, instrument_id=CODE, traded_volume=1, status="部成部撤"
+                )
+                if terminal_first:
+                    sim.on_order(done)
+                    self.assertEqual(pos.qty, 3)
+                else:
+                    sim.fill(2, 1, 1000)
+                    self.assertEqual(pos.qty, 2)
+                sim.on_tick(tick(stamp + 3 * second))
+                self.assertEqual(len(sim.orders), 2)
+                if terminal_first:
+                    sim.fill(2, 1, 1000)
+                else:
+                    sim.on_order(done)
+                sim.fill(2, 1, 1000)  # 重复成交回报不能扣第二次。
+                self.assertEqual((pos.qty, pos.target), (2, 0))
+                sim.on_tick(tick(stamp + 4 * second))
+                self.assertEqual((sim.by_id[3].reason, sim.by_id[3].qty), ("GB", 2))
+                sim.fill(3, 2, 1000)
+                self.assertFalse(self.b.positions or self.b.pending)
+                sim.finish()
+                fills = self.portfolio.report.data()["trades"][0]["fills"]
+                self.assertEqual([e["reason"] for e in fills], ["突破", "长休市前降险", "长休市前降险"])
+
+    def test_first_price_protection_snapshot_and_gap_fill(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 2, 1000, "B", 0, 4, T))
+            self.sim.fill(1, 2, 1000)
+            self.sim.on_tick(tick(T + M, 1000 + 5 * d))
+            snapshot = reporting.BacktestReport()
+            snapshot.record(self.portfolio)
+            held = snapshot.days[0]["holdings"][0]
+            self.assertEqual(
+                (held["first_protected"], held["trailing"], held["stop"]), (True, False, 1000)
+            )
+            self.sim.on_tick(tick(T + 2 * M, 1000 - 2 * d))
+            self.assertEqual((self.sim.by_id[2].reason, self.b.positions[CODE].qty), ("FP", 2))
+            self.sim.fill(2, 2, 1000 - 3 * d)
+            self.sim.finish()
+            trade = self.portfolio.report.data()["trades"][0]
+            self.assertEqual(trade["net"], -68)  # 实际逆向三跳 × 两手 × 10 元，另计 8 元费用。
+            event = trade["fills"][-1]
+            self.assertEqual(
+                (event["reason"], event["stop"], event["price"]), ("首价保护", 1000, 1000 - 3 * d)
+            )
+            self.assertTrue(event["first_protected"])
+            self.assertFalse(event["trailing"])
+
+    def test_gold_and_rubber_preclose_use_night_bar_then_shfe_close_limits(self):
+        def check_night(code, h, minute, base, atr, d):
+            stamp = T.replace(hour=h, minute=minute)
+            day = "20260701" if h == 2 else "20260702"
+            self.reset_simulation()
+            sim = self.sim
+            step = f.PRODUCTS[code[:-4]].tick_size
+
+            def quote(when, last):
+                return tick(
+                    when,
+                    last,
+                    code,
+                    day,
+                    bid_price1=last - step,
+                    ask_price1=last + step,
+                    upper_limit_price=2 * base,
+                )
+
+            sim.on_tick(quote(stamp - M, base))
+            market = self.portfolio.markets[code]
+            sim.submit(self.b.request(market.spec, d, 3, base, "B", 0, atr, stamp - M))
+            sim.fill(1, 3, base)
+            market.series.hour = f.Trend(
+                stamp.replace(minute=0), base, base, atr, d, d, 20, 0, {}, {}, {}, 0
+            )
+            sim.on_tick(quote(stamp - timedelta(seconds=1), round(base - d * 0.75 * atr, 2)))
+            active = SimpleNamespace(td_close_available=1, yd_close_available=2)
+            sim.get_position = Mock(return_value=SimpleNamespace(long=active, short=active))
+            sim.on_tick(quote(stamp, base))  # 新报价已回到首价，决策只看刚收完的分钟。
+            self.assertEqual((sim.by_id[2].reason, sim.by_id[2].qty), ("GB", 1))
+            sim.fill(2, 1, base - d * step)
+            active.td_close_available = 0
+            sim.on_tick(quote(stamp + timedelta(seconds=1), base))
+            self.assertEqual((sim.by_id[3].reason, sim.by_id[3].qty), ("GB", 2))
+            sim.fill(3, 2, base - d * step)
+            self.assertFalse(self.b.positions or self.b.pending)
+            self.assertEqual(self.b.fills["GB", None, d], 3)
+            self.assertEqual(self.portfolio.day, day)
+
+        for d in f.DIRECTIONS:
+            with self.subTest(d=d, product="au"):
+                check_night("au2610", 2, 25, 900, 0.08, d)
+            with self.subTest(d=d, product="ru"):
+                check_night("ru2609", 22, 55, 15000, 20, d)
 
     def test_partial_add_reduce_day_and_round_do_not_move_anchor(self):
         for d in f.DIRECTIONS:
@@ -694,6 +917,7 @@ class StrategyTests(unittest.TestCase):
                 (q.first_price, q.first_atr, q.extreme, q.stop, q.trailing),
                 (900, 5, 900, 900 + 10 * d, False),
             )
+            self.assertFalse(q.first_protected)
 
     def test_signed_score_boundaries(self):
         self.assertEqual(f._score_direction(0), 0)
@@ -1258,6 +1482,8 @@ class StrategyTests(unittest.TestCase):
             self.assertIsNone(data["maxLossDay"])
             self.assertIn("权益回撤仅供复盘", html)
             self.assertIn("权益回撤仅供复盘", self.output.getvalue())
+            self.assertIn("首价保护1.25 ATR", self.output.getvalue())
+            self.assertIn("长休市前5分钟逆向0.75 ATR降险", self.output.getvalue())
             for retired in ("回撤减半", "回撤停止", "首次停止日"):
                 self.assertNotIn(retired, html)
                 self.assertNotIn(retired, self.output.getvalue())
@@ -1475,7 +1701,7 @@ class StrategyTests(unittest.TestCase):
             )
             pos = book.positions[CODE] = f.Position(spec, d, 3000, 20)
             pos.increase(0, qty, 3000, 20)
-            for move, line in ((39, -40), (40, -10), (60, 10)):
+            for move, line in ((24, -40), (25, 0), (39, 0), (40, 0), (60, 10)):
                 pos.trail(3000 + d * move, 20)
                 self.assertEqual(pos.stop, 3000 + d * line)
             # 在 V1 原算例的极值处试算，2.5 ATR 跟踪使保本条件最多允许 16 手。
@@ -1811,8 +2037,8 @@ class StrategyTests(unittest.TestCase):
                 fill = data["trades"][0]["fills"][0]
                 self.assertEqual((fill["score"], fill["direction_score"]), (order.score, 80 * d))
                 self.assertEqual(
-                    (fill["initial"], fill["trailing"], fill["stop"]),
-                    (state["initial"], False, state["initial"]),
+                    (fill["initial"], fill["first_protected"], fill["trailing"], fill["stop"]),
+                    (state["initial"], False, False, state["initial"]),
                 )
                 self.assertIn("单笔上限", fill["limit_note"])
                 self.assertEqual(data["riskMinutes"], {"允许评估开加": 1})
@@ -1820,8 +2046,11 @@ class StrategyTests(unittest.TestCase):
                 self.assertNotIn("p", data["absent"])
                 for key in (
                     "stop_atr",
+                    "first_price_atr",
                     "trail_atr",
                     "trail_start_atr",
+                    "preclose_minutes",
+                    "preclose_loss_atr",
                     "product_risk",
                     "portfolio_risk",
                     "initial_margin",
@@ -1836,7 +2065,9 @@ class StrategyTests(unittest.TestCase):
                     "交易明细",
                     "买卖与转向",
                     "初始保护",
+                    "首价保护",
                     "移动止损",
+                    "长休市前降险",
                     "手数限制",
                 ):
                     self.assertIn(view, html)

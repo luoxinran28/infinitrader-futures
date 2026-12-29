@@ -36,6 +36,22 @@ DIRECTIONS = (1, -1)
 # MA10、MA5、排列、收盘位置、涨跌、结构、持仓量。量能与波动的公共分相减抵消。
 DIRECTION_MAX = 15 + 10 + 10 + 10 + 5 + 10 + 15
 MINUTE = timedelta(minutes=1)
+DAY_SESSIONS = ((540, 615), (630, 690), (810, 900))  # 北京时间，自午夜起的分钟数
+
+
+def validate_protection():
+    """两个入口共用。PythonLAB 在读取密钥、请求行情前先检查保护参数。"""
+    for key in ("stop_atr", "first_price_atr", "trail_atr", "preclose_loss_atr"):
+        value = CONFIG[key]
+        if type(value) not in (float, int) or not isfinite(value) or value <= 0:
+            raise ValueError(f"{key} 必须为正的有限 ATR 倍数")
+    value = CONFIG["trail_start_atr"]
+    if type(value) not in (float, int) or not isfinite(value) or value < 0:
+        raise ValueError("trail_start_atr 必须为非负的有限 ATR 倍数")
+    minutes = CONFIG["preclose_minutes"]
+    start, end = DAY_SESSIONS[-1]
+    if type(minutes) is not int or not 0 < minutes < end - start:
+        raise ValueError("preclose_minutes 必须为正整数，且复核时点须落在下午交易时段内")
 
 
 def action(reason, layer):
@@ -191,11 +207,17 @@ def _hm(value):
     return int(value[:2]) * 60 + int(value[2:])
 
 
+def _preclose(stamp, night):
+    """只在日盘、夜盘各自收市前的指定分钟收线时复核。"""
+    end = (stamp.hour * 60 + stamp.minute + CONFIG["preclose_minutes"]) % 1440
+    return end == DAY_SESSIONS[-1][1] or (bool(night) and end == _hm(night))
+
+
 def _slot(t, night):
     """收线标签。日盘累计交易分钟，夜盘单独锚定 21:00。返回序号、剩余连续时间、尾段。"""
     m = t.hour * 60 + t.minute
     offset = 0
-    for start, end in ((540, 615), (630, 690), (810, 900)):
+    for start, end in DAY_SESSIONS:
         if start < m <= end:
             i = offset + m - start
             return i, end - m, i > 180
@@ -315,6 +337,7 @@ class Position:
         self.first_price, self.first_atr = price, atr
         self.extreme = self.mark = price
         self.initial = self.stop = _stop(spec, direction, price, atr)
+        self.first_protected = False
         self.trailing = False
         self.current_atr = atr
         self.last_price, self.last_atr = price, atr
@@ -334,8 +357,9 @@ class Position:
         self.trail(price, self.current_atr)
 
     def protection(self):
+        first = "已触发" if self.first_protected else "未触发"
         state = "已启动" if self.trailing else "未启动"
-        return f"初始保护{self.initial} 极值{self.extreme} 移动{state} 保护价{self.stop}"
+        return f"初始保护{self.initial} 极值{self.extreme} 首价保护{first} 移动{state} 保护价{self.stop}"
 
     def status(self, main):
         if self.target is not None:
@@ -352,34 +376,47 @@ class Position:
         if self.target != 0:
             self.target, self.reason = 0, reason
 
+    def stop_reason(self):
+        """按实际触线价归因。跟踪启动后，生效的保护价仍可能是首价。"""
+        if self.stop == self.initial:
+            return "SL"
+        if self.first_protected and self.stop == self.first_price:
+            return "FP"
+        return "TS"
+
     def trail(self, price, atr):
-        """先查旧线。顺向走够首笔启动距离的当笔即跟踪，收紧后再检查一次。"""
+        """先查旧线。首价保护和移动跟踪可同笔生效，均只收紧，随后再查触线。"""
         direction = self.direction
         self.mark = price
         if direction * (price - self.stop) <= 0:
-            self.exit("SL" if self.stop == self.initial else "TS")
+            self.exit(self.stop_reason())
             return
         if direction * (price - self.extreme) > 0:
             self.extreme = price
         if atr and atr > 0 and isfinite(atr):
             self.current_atr = atr
+        if not self.first_protected and self.target != 0:
+            distance = CONFIG["first_price_atr"] * self.first_atr
+            if _reached(direction, self.extreme, self.first_price, distance):
+                self.first_protected = True
+                if direction * (self.first_price - self.stop) > 0:
+                    self.stop = self.first_price
         if not self.trailing:
             distance = CONFIG["trail_start_atr"] * self.first_atr
-            if not _reached(direction, self.extreme, self.first_price, distance):
-                return
-            self.trailing = True
-        line = _price(
-            self.extreme - direction * CONFIG["trail_atr"] * self.current_atr,
-            self.spec.tick,
-            direction < 0,
-        )
-        if direction * (line - self.stop) > 0:
-            self.stop = line
+            self.trailing = _reached(direction, self.extreme, self.first_price, distance)
+        if self.trailing:
+            line = _price(
+                self.extreme - direction * CONFIG["trail_atr"] * self.current_atr,
+                self.spec.tick,
+                direction < 0,
+            )
+            if direction * (line - self.stop) > 0:
+                self.stop = line
         if direction * (price - self.stop) <= 0:
-            self.exit("TS")
+            self.exit(self.stop_reason())
 
     def review(self, hour, bars):
-        """反向先清仓。首次转弱最多减一次，余仓等待下一根完整小时线确认。"""
+        """先看反向和转弱，已有平减仓目标则跳过长休市前降险。"""
         if not hour or self.target == 0:
             return
         direction = self.direction
@@ -405,6 +442,17 @@ class Position:
                 if not self.frozen and len(self.batches) > 1:
                     self.target, self.reason = self.qty - self.batches[-1], "RED"
                 self.frozen = True
+        # 先处理原有退出和转弱减仓。这里只设置目标，等本合约新报价再报单。
+        if self.target is None and not self.trailing and bars:
+            bar = bars[-1]
+            if _preclose(bar.time, PRODUCTS[self.spec.product].night_end) and _reached(
+                -direction, bar.close, self.first_price, CONFIG["preclose_loss_atr"] * self.first_atr
+            ):
+                self.exit("GB")
+                print(
+                    f"[长休市前降险] {bar.time} {self.spec.code} {side(direction)} "
+                    f"首价{self.first_price} 首笔ATR{self.first_atr:.4f} 收盘{bar.close} 目标0手"
+                )
 
 
 def order_size(spec, direction, price, atr, budget, position=None, limits=None):
@@ -670,6 +718,7 @@ class Book:
                 "first_price": position.first_price,
                 "first_atr": position.first_atr,
                 "initial": position.initial,
+                "first_protected": position.first_protected,
                 "trailing": position.trailing,
                 "extreme": position.extreme,
                 "stop": position.stop,
@@ -1282,7 +1331,7 @@ def session_start(stamp, night):
     if not _slot(stamp, night):
         return None
     minute = stamp.hour * 60 + stamp.minute
-    for start, end in ((540, 615), (630, 690), (810, 900)):
+    for start, end in DAY_SESSIONS:
         if start < minute <= end:
             return stamp - (minute - start) * MINUTE
     return stamp - ((minute - 1260) % 1440) * MINUTE
@@ -1655,10 +1704,7 @@ class V2(BaseStrategy):
     def on_start(self):
         if not 0 <= CONFIG["min_score"] <= 100:
             raise ValueError("方向分门槛必须在 0 到 100 之间")
-        if any(not isfinite(CONFIG[k]) or CONFIG[k] <= 0 for k in ("stop_atr", "trail_atr")):
-            raise ValueError("初始止损和跟踪距离须为正数")
-        if not isfinite(CONFIG["trail_start_atr"]) or CONFIG["trail_start_atr"] < 0:
-            raise ValueError("移动止损启动距离不能为负")
+        validate_protection()
         if type(CONFIG["holdings_throttle_min"]) is not int or CONFIG["holdings_throttle_min"] <= 0:
             raise ValueError("持仓刷新间隔必须为正整数分钟")
         if self.started:
