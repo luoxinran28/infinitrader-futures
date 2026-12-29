@@ -269,7 +269,8 @@ def save_report(portfolio):
     data = portfolio.report.data()
     folder = Path(__file__).resolve().parent / "backtest_reports"
     folder.mkdir(exist_ok=True)
-    path = folder / f"{VERSION}_{datetime.now():%Y%m%d_%H%M%S_%f}.html"
+    products = "_".join(data["products"])
+    path = folder / f"{VERSION}_{products}_{datetime.now():%Y%m%d_%H%M%S_%f}.html"
     path.write_text(report_html(data), encoding="utf-8")
     print("[V2报告]", path)
     if os.getenv("V2_OPEN_REPORT", "1") != "0":

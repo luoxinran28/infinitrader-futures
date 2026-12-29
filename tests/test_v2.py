@@ -52,9 +52,12 @@ base = SimpleNamespace(
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "20261229_v2"))
 fetch = importlib.import_module("fetch_data_v2")
-reporting = importlib.import_module("reports_v2")
-with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
-    f = importlib.import_module("strategies_v2")
+config = importlib.import_module("configs_v2")
+# 全品种回归独立于本次分组，部署测试和默认离线入口仍读取当前配置。
+with patch.object(config, "PRODUCTS", config.ALL_PRODUCTS):
+    reporting = importlib.import_module("reports_v2")
+    with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
+        f = importlib.import_module("strategies_v2")
 
 T = datetime(2026, 7, 1, 10)
 M = timedelta(minutes=1)
@@ -417,19 +420,23 @@ class ReplayTests(unittest.TestCase):
         for code in f.contracts():
             if not code.startswith("p"):
                 self.cache(code, "20260622")
-        missing = self.replay()
+        missing = self.replay("--four")
         self.assertEqual(missing.returncode, 2)
         self.assertIn("p2609、p2701、p2705", missing.stderr)
         self.assertNotIn("净损益", missing.stdout)
         for month in f.PRODUCTS["p"].months:
             self.cache("p" + month, "20260618")
-        warmup = self.replay()
+        warmup = self.replay("--four")
         self.assertEqual(warmup.returncode, 2)
         self.assertIn("评估期未收到 p 的有效 Tick", warmup.stderr)
         self.assertNotIn("净损益", warmup.stdout)
         for month in f.PRODUCTS["p"].months:
             self.cache("p" + month, "20260622")
-        for args, products in (((), list(f.PRODUCTS)), (("--three",), ["au", "ru", "jd"])):
+        for args, products in (
+            ((), list(config.ACTIVE_PRODUCTS)),
+            (("--four",), list(f.PRODUCTS)),
+            (("--three",), ["au", "ru", "jd"]),
+        ):
             result = self.replay(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
@@ -462,7 +469,7 @@ class ReplayTests(unittest.TestCase):
                     last = round(base + direction * delta * settings.tick_size, 2)
                     quotes.append((minute * 60 + (0 if i == 22 else 59), last))
                 self.cache(code, day.strftime("%Y%m%d"), quotes)
-        result = self.replay()
+        result = self.replay("--four")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
         normal, stress = [row for row in rows if row["方案"] == "V2延迟跟踪"]
@@ -1237,7 +1244,8 @@ class StrategyTests(unittest.TestCase):
             parameters = f.CONFIG.copy()
             reporting.run_backtest(f)
             self.assertEqual(f.CONFIG, parameters)
-            (report,) = (Path(folder) / "backtest_reports").glob("V2_[0-9]*.html")
+            (report,) = (Path(folder) / "backtest_reports").glob("V2_au_ru_jd_p_*.html")
+            self.assertRegex(report.name, r"^V2_au_ru_jd_p_\d{8}_\d{6}_\d{6}\.html$")
             browser.assert_called_once_with(report.resolve().as_uri())
             html = report.read_text(encoding="utf-8")
             self.assertNotIn("fake_key", html)
@@ -1265,6 +1273,21 @@ class StrategyTests(unittest.TestCase):
             reporting.run_backtest(f)
             browser.assert_not_called()
             self.assertEqual(len(list(report.parent.glob("*.html"))), 2)
+
+    def test_report_filename_follows_selected_products(self):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(reporting, "__file__", str(Path(folder) / "reports_v2.py")),
+            patch.dict(os.environ, V2_OPEN_REPORT="0"),
+            patch.object(reporting, "datetime") as clock,
+        ):
+            clock.now.return_value = datetime(2026, 12, 29, 18, 34, 41, 616172)
+            for codes in (("au", "ru"), ("jd", "p"), ("ru", "au")):
+                report = Mock(days=[T])
+                report.data.return_value = {"products": {p: reporting.PRODUCT_NAMES[p] for p in codes}}
+                path = reporting.save_report(SimpleNamespace(report=report))
+                self.assertEqual(path.name, f"V2_{codes[0]}_{codes[1]}_20261229_183441_616172.html")
+                self.assertTrue(path.is_file())
 
     def test_full_warmup_to_next_tick_fill_both_directions(self):
         for direction in (1, -1):

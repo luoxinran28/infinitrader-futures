@@ -38,7 +38,7 @@ python -c "import sys; print(sys.executable, sys.version)"
 python -c "from self_strategy.V2 import V2, contracts; from pythongo.backtesting.engine import run; print(V2.__name__, len(contracts()))"
 ```
 
-默认应显示 `V2 14`。导入失败时核对工作目录、文件扩展名、解释器位数和平台依赖。接口索引见 [PythonGO v2 本地参考](../../20261221_v1/docs/pythongo-v2.md)。
+第一组应显示 `V2 8`，切换到第二组后应显示 `V2 6`。在 `configs_v2.py` 中切换两行 `ACTIVE_PRODUCTS` 的注释，每次只启用一行，保存后重新运行。导入失败时核对工作目录、文件扩展名、解释器位数和平台依赖。接口索引见 [PythonGO v2 本地参考](../../20261221_v1/docs/pythongo-v2.md)。
 
 **从旧版 V2 升级**时，同时替换根目录的 `configs_v2.py`、`reports_v2.py` 和 `self_strategy/V2.py`。本次未更改 `fetch_data_v2.py`。重启回测进程并从头回放，在 `[止损预算]` 核对「权益回撤仅供复盘」。历史 HTML 是独立快照，沿用生成时的规则。
 
@@ -68,7 +68,9 @@ python reports_v2.py
 
 仅做 PythonLAB 且四个源文件均以仓库原名放在 `pyStrategy` 下时，可运行 `python strategies_v2.py`。两端共用时采用上图布局，避免维护两份策略。
 
-默认自动打开新生成的 HTML。可用 `$env:V2_OPEN_REPORT = '0'` 关闭自动打开，文件仍写入 `pyStrategy/backtest_reports/V2_日期_时间_微秒.html`。用 `Remove-Item Env:V2_OPEN_REPORT` 恢复默认。页面自带数据和绘图代码，可断网打开或打印当前页。文件含参数和成交明细，保留在本地。
+报告保存在 `pyStrategy/backtest_reports/`。文件名按本次配置顺序列出品种代码，例如 `V2_au_ru_20261229_183441_616172.html`。未成交的品种也保留在文件名中。
+
+默认自动打开新生成的 HTML。可用 `$env:V2_OPEN_REPORT = '0'` 关闭自动打开，用 `Remove-Item Env:V2_OPEN_REPORT` 恢复默认。页面自带数据和绘图代码，可断网打开或打印当前页。文件含参数和成交明细，保留在本地。
 
 ## 3. 缓存、自然日与交易日
 
@@ -104,7 +106,7 @@ python reports_v2.py
 
 | 阶段 | 先看哪些行 | 排查重点 |
 | --- | --- | --- |
-| 启动 | `[V2参数]`、`[V2启动]`、`[仓位限制]`、`[止损预算]` | 本金、日期、14 个月份、费率和预算。初始、启动、跟踪依次为 2、2、2.5 ATR |
+| 启动 | `[V2参数]`、`[V2启动]`、`[仓位限制]`、`[止损预算]` | 本金、日期、当前组的候选月份、费率和预算。初始、启动、跟踪依次为 2、2、2.5 ATR |
 | 取数 | `[V2缓存]`、`[V2查询]`、`[V2重试]`、`[V2下载]`、`[V2逐日回放]` | 根目录、自然日命中数、缺口和回放进度 |
 | 选月 | `[V2交易日]`、`[选品结果]`、`[合约信息]`、`[合约池状况]` | 昨收快照、期限和流动性。打开 `log_detail` 展开方向分、多空分、斜率、ATR、ADX 和 ER |
 | 准入 | `[首仓测算]`、`[交易信号]`、`[未报单]` | 首仓测算按期初本金空仓试算。实际信号还受当时权益、预占、盘口和暂停限制 |
@@ -144,7 +146,7 @@ ruff format --check strategies tests
 
 后两条需要 Ruff。[test_v1.py](../../../tests/test_v1.py) 保留基线断言。[test_v2.py](../../../tests/test_v2.py) 用标准库构造 Tick、双向信号、委托成交回调、缓存和临时 Windows 文件布局。它验证状态变化及只读边界，不替代真实平台测试。
 
-历史验证用 [replay_v2.py](../../../tests/replay_v2.py)。默认检查四品种，包含棕榈油的 3 个候选月份。仅需前三品种对照时才添加 `--three`。
+历史验证用 [replay_v2.py](../../../tests/replay_v2.py)。默认检查当前分组。合并复核四品种时添加 `--four`。仅需前三品种对照时才添加 `--three`。
 
 ```bash
 python tests/replay_v2.py --save

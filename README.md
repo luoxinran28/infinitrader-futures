@@ -1,6 +1,6 @@
 # V2 · 无限易商品期货双向波段
 
-当前版本在 [strategies/20261229_v2/](strategies/20261229_v2/)。黄金、天然橡胶、鸡蛋、棕榈油共用 **300 万元模拟本金**，共 14 个实际月份。PythonLAB 做历史模拟，PythonGO 只读观察，不接管手工仓，不发单、撤单或自动止损。
+当前版本在 [strategies/20261229_v2/](strategies/20261229_v2/)。当前分组回测先跑黄金、天然橡胶（8 个合约），再跑鸡蛋、棕榈油（6 个合约）。在 `configs_v2.py` 中切换两行 `ACTIVE_PRODUCTS` 的注释，每次只启用一行，每组共用 **300 万元模拟本金**。PythonLAB 做历史模拟，PythonGO 只读观察，不接管手工仓，不发单、撤单或自动止损。
 
 - [策略说明](strategies/20261229_v2/docs/strategy_guide_v2.md)沿用 V1 章节。读过 V1 可先看 2.3 移动保护、2.4 综合算例、第 3 节品种和第 5 节预算。
 - [开发与部署说明](strategies/20261229_v2/docs/code_guide_v2.md)介绍 Windows 安装、模块调用、缓存补缺、事件顺序、日志、复盘和排错。
@@ -26,7 +26,7 @@ ruff check strategies tests
 ruff format --check strategies tests
 ```
 
-安装 Ruff 后再运行后两条。历史对照另用 [tests/replay_v2.py](tests/replay_v2.py)，只读本地 `ticks/`，不登录、不补下载。默认检查四品种。若某个候选合约全程没有文件，或某个品种在评估期没有有效行情，脚本会报出代码并停止。可用 `--ticks` 指定另一个 Tick 根目录。
+安装 Ruff 后再运行后两条。历史对照另用 [tests/replay_v2.py](tests/replay_v2.py)，只读本地 `ticks/`，不登录、不补下载。默认跟随当前分组。使用 `--four` 可复核四品种合并结果。若某个候选合约全程没有文件，或某个品种在评估期没有有效行情，脚本会报出代码并停止。可用 `--ticks` 指定另一个 Tick 根目录。
 
 ```bash
 python tests/replay_v2.py --save

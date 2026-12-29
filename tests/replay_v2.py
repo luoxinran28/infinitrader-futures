@@ -50,7 +50,7 @@ def daily_files(root, config, products):
     files = defaultdict(dict)
     missing = []
     for product in products:
-        spec = config.PRODUCTS[product]
+        spec = config.ALL_PRODUCTS[product]
         for month in spec.months:
             code = product + month
             days = []
@@ -361,7 +361,7 @@ def run(args):
             shared -= {"halve_dd", "stop_dd"}
         if any(module.CONFIG[k] != config.CONFIG.get(k) for k in shared) or module.TERMS != config.TERMS:
             raise ValueError("三组须使用相同本金、成本、共用非预算参数及逐日覆盖")
-        universe = {p: config.PRODUCTS[p] for p in products}
+        universe = {p: config.ALL_PRODUCTS[p] for p in products}
         module.PRODUCTS = reports.PRODUCTS = universe
         reports.PRODUCT_NAMES = config.PRODUCT_NAMES
         module.CONFIG = reports.CONFIG = dict(module.CONFIG)
@@ -456,7 +456,9 @@ def save_results(folder, results, products, reports):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ticks", type=Path, default=ROOT / "ticks")
-    parser.add_argument("--three", action="store_true", help="明确仅验收 au、ru、jd，不代表四品种组合")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--three", action="store_true", help="仅验收 au、ru、jd")
+    group.add_argument("--four", action="store_true", help="验收全部四品种，忽略当前分组")
     parser.add_argument("--workers", type=int, default=1, choices=(1, 2, 3), help="同时回放的组数")
     parser.add_argument(
         "--save", action="store_true", help="在忽略目录保留本次核对明细和两份 V2 离线报告"
@@ -465,7 +467,9 @@ def main():
     with patch.object(sys, "path", [str(V2), *sys.path]):
         config = importlib.import_module("configs_v2")
         reports = importlib.import_module("reports_v2")
-    products = ("au", "ru", "jd") if args.three else tuple(config.PRODUCTS)
+    products = tuple(config.ALL_PRODUCTS if args.four else config.PRODUCTS)
+    if args.three:
+        products = ("au", "ru", "jd")
     print("仅使用本地 Tick，验证品种", "、".join(products), flush=True)
     try:
         files = daily_files(args.ticks, config, products)
