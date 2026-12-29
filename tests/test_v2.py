@@ -1,0 +1,1906 @@
+"""不连接账户和行情服务。用与 PythonGO v2 同名的字段驱动真实策略回调。"""
+
+import asyncio
+import contextlib
+import importlib
+import io
+import json
+import os
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import weakref
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+
+class EngineStub:
+    def handle_tick_file(self):
+        pass
+
+
+class StrategyStub:
+    def on_start(self):
+        self.trading = True
+
+    def on_stop(self):
+        self.trading = False
+
+    def on_tick(self, tick):
+        pass
+
+    def on_trade(self, trade, log):
+        pass
+
+    def on_cancel(self, order):
+        pass
+
+    def on_order(self, order):
+        pass
+
+
+base = SimpleNamespace(
+    BaseParams=SimpleNamespace,
+    BaseState=SimpleNamespace,
+    BaseStrategy=StrategyStub,
+    Field=lambda default, title: default,
+)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "20261229_v2"))
+fetch = importlib.import_module("fetch_data_v2")
+reporting = importlib.import_module("reports_v2")
+with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
+    f = importlib.import_module("strategies_v2")
+
+T = datetime(2026, 7, 1, 10)
+M = timedelta(minutes=1)
+CODE = "p2609"
+
+
+def tick(stamp=T, price=1000, code=CODE, day=None, volume=10000, oi=20000, **fields):
+    values = {
+        "instrument_id": code,
+        "datetime": stamp,
+        "trading_day": day or stamp.strftime("%Y%m%d"),
+        "last_price": price,
+        "bid_price1": price - 1,
+        "ask_price1": price + 1,
+        "open_interest": oi,
+        "turnover": price * volume * 10,
+        "volume": volume,
+        "upper_limit_price": 2000,
+        "lower_limit_price": 50,
+    }
+    return SimpleNamespace(**(values | fields))
+
+
+class Simulation(f.V2):
+    """手工控制成交、撤单的到达时间，只提供策略实际调用的方法。"""
+
+    def __init__(self):
+        super().__init__()
+        self.backtest_enabled = True
+        self.portfolio.report = reporting.BacktestReport()
+        self.on_start()
+        self.orders = []
+        self.cancels = []
+
+    def send_order(self, **kwargs):
+        self.orders.append(("open", kwargs))
+        return len(self.orders)
+
+    def auto_close_position(self, **kwargs):
+        self.orders.append(("close", kwargs))
+        return len(self.orders)
+
+    def cancel_order(self, order_id):
+        self.cancels.append(order_id)
+        return 0
+
+    def fill(self, order_id, qty, price, trade_id="1"):
+        order = self.orders[order_id - 1][1]
+        self.on_trade(
+            SimpleNamespace(
+                instrument_id=order["instrument_id"],
+                order_id=order_id,
+                memo=order["memo"],
+                trade_id=trade_id,
+                volume=qty,
+                price=price,
+            )
+        )
+
+
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.remote = Mock()
+        self.market = fetch.LocalFirstMarket(self.remote, folder.name)
+
+    def cache(self, day, content="tick"):
+        folder = self.market.root / "SHFE" / day[:4] / day[4:6]
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"ru2609_{day}.csv").write_text(content)
+
+    def rows(self, start="2026-05-28", end="2026-05-31"):
+        return list(self.market.get_tick_data("SHFE", "ru2609", start, end))
+
+    def test_all_local_including_saturday(self):
+        for day in ("20260528", "20260529", "20260530"):
+            self.cache(day)
+        self.assertEqual(len(self.rows()), 3)
+        self.remote.get_tick_data.assert_not_called()
+
+    def test_only_gaps_and_order(self):
+        for day in ("20260528", "20260530", "20260601"):
+            self.cache(day)
+        self.remote.get_tick_data.side_effect = [
+            [{"date": "2026-05-29", "url": "test"}],
+            [],
+            [{"date": "2026-06-02", "url": "test"}],
+        ]
+        rows = self.rows(end="2026-06-03")
+        self.assertEqual(
+            [r["date"] for r in rows],
+            ["2026-05-28", "2026-05-29", "2026-05-30", "2026-06-01", "2026-06-02"],
+        )
+        self.assertEqual(
+            [
+                (c.kwargs["start_date"], c.kwargs["end_date"])
+                for c in self.remote.get_tick_data.call_args_list
+            ],
+            [("2026-05-29", "2026-05-30"), ("2026-05-31", "2026-06-01"), ("2026-06-02", "2026-06-03")],
+        )
+
+    def test_expired_request_retries_only_current_gap(self):
+        self.cache("20260529")
+        query = self.remote.get_tick_data
+        query.side_effect = [
+            [],
+            Exception('{"code":"REQUEST_EXPIRED"}'),
+            [{"date": "2026-05-30", "url": "test"}],
+        ]
+        self.assertEqual([row["date"] for row in self.rows()], ["2026-05-29", "2026-05-30"])
+        self.assertEqual(query.call_args_list[1], query.call_args_list[2])
+
+    def test_request_errors_stop(self):
+        for code, calls in (("REQUEST_EXPIRED", 2), ("NO_AVAILABLE_ORDER", 1)):
+            query = self.remote.get_tick_data
+            query.reset_mock()
+            query.side_effect = Exception(json.dumps({"code": code}))
+            with self.assertRaisesRegex(Exception, code):
+                self.rows()
+            self.assertEqual(query.call_count, calls)
+
+    def test_expired_during_iteration_does_not_repeat_returned_dates(self):
+        def expired():
+            yield {"date": "2026-05-28", "url": "old"}
+            raise RuntimeError("REQUEST_EXPIRED")
+
+        rows = [{"date": f"2026-05-{day}", "url": "new"} for day in (28, 29, 30)]
+        self.remote.get_tick_data.side_effect = [expired(), reversed(rows)]
+        self.assertEqual(self.rows(), rows)
+        self.assertEqual(self.remote.get_tick_data.call_count, 2)
+
+    def test_expired_hint_retries_only_once_before_downloading(self):
+        query = self.remote.get_tick_data
+        self.cache("20260528")
+        invalid = [{"date": "2026-05-30", "hint": "REQUEST_EXPIRED"}]
+        query.side_effect = [invalid, [{"date": "2026-05-30", "url": "renewed"}]]
+        self.assertEqual(self.rows()[-1]["url"], "renewed")
+        self.assertEqual(query.call_args_list[0], query.call_args_list[1])
+        self.assertEqual(query.call_args.kwargs["start_date"], "2026-05-29")
+        query.reset_mock()
+        query.side_effect = [invalid, invalid]
+        with self.assertRaisesRegex(RuntimeError, "请求再次过期"):
+            self.rows()
+        self.assertEqual(query.call_count, 2)
+
+    def test_empty_cache_stops_before_request(self):
+        self.cache("20260530", "")
+        with self.assertRaisesRegex(ValueError, "ru2609_20260530"):
+            self.rows()
+        self.remote.get_tick_data.assert_not_called()
+
+    def test_denied_stops_and_restores_engine(self):
+        class Engine(EngineStub):
+            def __init__(inner):
+                inner.market_center = self.remote
+                inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
+
+        engine = SimpleNamespace(Engine=Engine, BacktestingFrame=object)
+        self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}]
+        with self.assertRaisesRegex(RuntimeError, "NO_AVAILABLE_ORDER"), fetch.local_first(engine):
+            self.market = engine.Engine().market_center
+            self.rows()
+        self.assertIs(engine.Engine, Engine)
+
+    def test_daily_replay_releases_ticks_and_keeps_trading_day(self):
+        class Engine(EngineStub):
+            def __init__(inner):
+                inner.market_center = self.remote
+                inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
+                inner.play_ticks, inner.current_ticks = {}, {}
+                inner.tick_start_date, inner.tick_end_date = "2026-05-29", "2026-05-31"
+
+            def set_instrument_data(self, exchange, instrument_id):
+                pass
+
+        class Tick:
+            def __init__(self, code, day, hour):
+                self.instrument_id = code
+                self.datetime = datetime.fromisoformat(day).replace(hour=hour)
+                self.trading_day = "20260529" if hour == 9 else "20260601"
+
+            def copy(self):
+                return (self.datetime.hour, self.instrument_id)
+
+        codes = ("ru2609", "au2612")
+        for day in ("20260529", "20260530"):
+            for code in codes:
+                path = self.market.tick_path("SHFE", code, datetime.strptime(day, "%Y%m%d"))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("test")
+        events, refs = [], []
+
+        def load(exchange, path, natural_day):
+            code = Path(path).name.split("_")[0]
+            if natural_day == "2026-05-30":
+                self.assertTrue(all(ref() is None for ref in refs))
+                return [Tick(code, natural_day, 1)]
+            early = Tick(code, natural_day, 9)
+            refs.append(weakref.ref(early))
+            return [Tick(code, natural_day, 21), early]
+
+        sdk = SimpleNamespace(
+            Engine=Engine, BacktestingFrame=object, load_ticks=Mock(side_effect=load), Scheduler=Mock()
+        )
+        with fetch.local_first(sdk):
+            frame = sdk.BacktestingFrame()
+            frame.engine = sdk.Engine()
+            frame.strategy = SimpleNamespace(on_tick=events.append)
+            frame.record_daily_result = events.append
+            frame.finish = Mock()
+            frame.backtesting_result = SimpleNamespace(trading_days=[])
+            for code in codes:
+                frame.engine.handle_tick_file("SHFE", code)
+            sdk.load_ticks.assert_not_called()
+            asyncio.run(frame.tick())
+            frame.finish.assert_called_once()
+            self.assertEqual(frame.backtesting_result.trading_days, ["20260529", "20260601"])
+            self.assertEqual(
+                events,
+                [
+                    (9, codes[0]),
+                    (9, codes[1]),
+                    "20260529",
+                    (21, codes[0]),
+                    (21, codes[1]),
+                    (1, codes[0]),
+                    (1, codes[1]),
+                    "20260601",
+                ],
+            )
+            self.remote.get_tick_data.assert_not_called()
+        self.assertIs(sdk.BacktestingFrame, object)
+
+    def engine(self, load):
+        class Engine(EngineStub):
+            def __init__(inner):
+                inner.market_center = self.remote
+                inner.config = SimpleNamespace(cache_dir=self.market.root.parent)
+                inner.play_ticks, inner.current_ticks = {}, {}
+                inner.tick_start_date, inner.tick_end_date = "2026-05-28", "2026-05-31"
+
+            def set_instrument_data(self, exchange, instrument_id):
+                pass
+
+        return SimpleNamespace(
+            Engine=Engine, BacktestingFrame=object, load_ticks=load, save_zip_stream=Mock()
+        )
+
+    def test_download_only_missing_file_and_restore_after_bad_data(self):
+        self.cache("20260528")
+        self.cache("20260530")
+        self.remote.get_tick_data.return_value = [{"date": "2026-05-29", "url": "mock"}]
+        sdk = self.engine(Mock(return_value=[]))
+        original = sdk.Engine
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("20260529")
+        with self.assertRaisesRegex(ValueError, "ru2609_20260529"), fetch.local_first(sdk):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertEqual(list(lab.files), ["2026-05-28", "2026-05-29", "2026-05-30"])
+            sdk.save_zip_stream.assert_called_once_with("mock", lab.config.cache_dir)
+            sdk.load_ticks.assert_not_called()
+            lab.daily_ticks("2026-05-29")
+        self.assertIs(sdk.Engine, original)
+        self.assertIs(sdk.BacktestingFrame, object)
+        for load in (Mock(side_effect=ValueError("坏行")), Mock(return_value=[tick()])):
+            sdk = self.engine(load)
+            with fetch.local_first(sdk):
+                lab = sdk.Engine()
+                lab.handle_tick_file("SHFE", "ru2609")
+                with self.assertRaisesRegex(ValueError, "Tick 解析失败.*ru2609_20260528"):
+                    lab.daily_ticks("2026-05-28")
+
+    def test_invalid_response_and_failed_download(self):
+        for rows, reason in (
+            ([{"date": "2026-05-31", "url": "mock"}], "超出"),
+            ([{"date": "2026-05-28", "url": "mock"}] * 2, "重复"),
+            ([{"url": "mock"}], "日期无效"),
+        ):
+            self.remote.get_tick_data.return_value = rows
+            with self.assertRaisesRegex(ValueError, reason):
+                self.rows()
+        self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "url": "mock"}]
+        sdk = self.engine(Mock())
+        with fetch.local_first(sdk), self.assertRaisesRegex(ValueError, "文件缺失或为空"):
+            sdk.Engine().handle_tick_file("SHFE", "ru2609")
+        sdk.save_zip_stream.side_effect = Exception("不可回显下载地址")
+        with fetch.local_first(sdk), self.assertRaisesRegex(RuntimeError, "下载或解压失败") as caught:
+            sdk.Engine().handle_tick_file("SHFE", "ru2609")
+        self.assertNotIn("不可回显", str(caught.exception))
+
+    def test_invalid_or_reversed_trading_day_restores_engine(self):
+        self.cache("20260528")
+        self.remote.get_tick_data.return_value = []
+        for bad, reason in (("20261301", "交易日无效"), ("20260527", "交易日倒序")):
+            rows = [
+                SimpleNamespace(
+                    instrument_id="ru2609",
+                    datetime=datetime(2026, 5, 28, 9, i),
+                    trading_day=day,
+                    copy=Mock(),
+                )
+                for i, day in enumerate(("20260528", bad))
+            ]
+            sdk = self.engine(Mock(return_value=rows))
+            sdk.Scheduler = Mock()
+            original = sdk.Engine
+            with self.assertRaisesRegex(ValueError, reason), fetch.local_first(sdk):
+                frame = sdk.BacktestingFrame()
+                frame.engine = sdk.Engine()
+                frame.engine.handle_tick_file("SHFE", "ru2609")
+                frame.strategy = Mock()
+                frame.backtesting_result = SimpleNamespace(trading_days=[])
+                frame.record_daily_result = Mock()
+                frame.finish = Mock()
+                asyncio.run(frame.tick())
+            self.assertIs(sdk.Engine, original)
+            self.assertIs(sdk.BacktestingFrame, object)
+            self.assertEqual(frame.strategy.on_tick.call_count, 1)
+            frame.record_daily_result.assert_not_called()
+            frame.finish.assert_not_called()
+
+
+class ReplayTests(unittest.TestCase):
+    """用临时 CSV 检查离线验收入口，不从仓库行情目录取数。"""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def cache(self, code, day, quotes=((0, 1000), (60, 1000))):
+        product = f.PRODUCTS[code[:-4]]
+        path = self.root / product.exchange / day[:4] / day[4:6] / f"{code}_{day}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.strptime(day, "%Y%m%d").replace(hour=9)
+        ms = (stamp - datetime(1970, 1, 1, 8)) // timedelta(milliseconds=1)
+        with path.open("w", encoding="utf-8") as stream:
+            stream.write(
+                "InstrumentID,Timestamp,TradingDay,Volume,LastPrice,Turnover,OpenInterest,"
+                "BidPrice1,BidVolume1,AskPrice1,AskVolume1,UpperLimitPrice,LowerLimitPrice\n"
+            )
+            for i, (seconds, last) in enumerate(quotes, 1):
+                bid, ask = round(last - product.tick_size, 2), round(last + product.tick_size, 2)
+                stream.write(
+                    f"{code},{ms + 1000 * seconds},{day},{i * 100},{last},{i * 250000},"
+                    f"{20000 + i * 100},{bid},20,{ask},40,30000,20\n"
+                )
+
+    def replay(self, *args):
+        script = Path(__file__).with_name("replay_v2.py")
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(script), "--ticks", str(self.root), *args],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+        )
+
+    def test_four_products_require_real_coverage_in_evaluation(self):
+        for code in f.contracts():
+            if not code.startswith("p"):
+                self.cache(code, "20260622")
+        missing = self.replay()
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("p2609、p2701、p2705", missing.stderr)
+        self.assertNotIn("净损益", missing.stdout)
+        for month in f.PRODUCTS["p"].months:
+            self.cache("p" + month, "20260618")
+        warmup = self.replay()
+        self.assertEqual(warmup.returncode, 2)
+        self.assertIn("评估期未收到 p 的有效 Tick", warmup.stderr)
+        self.assertNotIn("净损益", warmup.stdout)
+        for month in f.PRODUCTS["p"].months:
+            self.cache("p" + month, "20260622")
+        for args, products in (((), list(f.PRODUCTS)), (("--three",), ["au", "ru", "jd"])):
+            result = self.replay(*args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(len({(r["方案"], r["撮合"]) for r in rows}), 6)
+            for row in rows:
+                self.assertEqual(list(row["分品种"]), products)
+                self.assertEqual((row["交易日"], row["复核分钟"]), (1, 1))
+            self.assertIn("无有效首仓测算", result.stdout)
+
+    def test_synthetic_four_products_open_and_close_with_both_matchers(self):
+        # 全部为人工报价。前 20 个工作日预热，首个评估日四品种同分钟突破。
+        first = datetime(2026, 5, 25)
+        days = [first + timedelta(days=i) for i in range(32)]
+        minutes = (*range(75), *range(90, 150), *range(270, 360))
+        for code, product in f.contracts().items():
+            settings = f.PRODUCTS[product]
+            leader = code == product + settings.months[0]
+            direction = 1 if product in ("au", "p") else -1
+            base = {"au": 847, "ru": 14100, "jd": 4100, "p": 8040}[product]
+            for index, day in enumerate(d for d in days if d.weekday() < 5):
+                quotes = []
+                for i, minute in enumerate(minutes if leader else (0, 359)):
+                    delta = 3 * index + min(2, i // 60)
+                    if index == 20:
+                        delta = 59 if i < 21 else 61 if i < 30 else 71 if i < 40 else 64
+                    last = round(base + direction * delta * settings.tick_size, 2)
+                    quotes.append((minute * 60 + (0 if i == 22 else 59), last))
+                self.cache(code, day.strftime("%Y%m%d"), quotes)
+        result = self.replay()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        normal, stress = [row for row in rows if row["方案"] == "V2延迟跟踪"]
+        for row in (normal, stress):
+            self.assertEqual((row["交易日"], row["有效主力小时"], row["方向切换"]), (4, 48, 8))
+            self.assertEqual((row["首仓"], row["持仓"]), (4, []))
+            self.assertEqual(row["首笔"][:4], ["2026-06-22 09:22:00", "au2608", "多", 4])
+            self.assertTrue(all(row["分品种"][p] for p in f.PRODUCTS))
+            self.assertEqual(sum(row["分品种"].values()), row["期末权益"] - 3_000_000)
+        self.assertEqual((normal["首笔"][-1], stress["首笔"][-1]), (848.24, 848.26))
+        self.assertEqual((normal["费用"], stress["费用"]), (484, 328))
+
+
+class StrategyTests(unittest.TestCase):
+    def setUp(self):
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch.dict(f.CONFIG))
+        self.reset_simulation()
+
+    def reset_simulation(self):
+        self.sim = Simulation()
+        self.portfolio = self.sim.portfolio
+        self.b = self.portfolio.book
+        self.s = f.contract_spec(CODE, "20260701", 50, 2000)
+
+    def position(self, direction, price=100, atr=2, qty=6):
+        p = f.Position(self.s, direction, price, atr)
+        p.increase(0, qty, price, atr)
+        return p
+
+    def test_defaults_and_palm_oil(self):
+        self.assertEqual(
+            (reporting.REPLAY_FROM, f.START, f.OUT_OF_SAMPLE, f.END),
+            ("2026-05-18", "2026-06-22", "2026-11-22", "2026-12-22"),
+        )
+        self.assertEqual(f.VERSION, "V2")
+        self.assertIs(f.CONFIG, reporting.CONFIG)
+        self.assertEqual(list(f.PRODUCTS), ["au", "ru", "jd", "p"])
+        self.assertEqual(
+            list(f.contracts()),
+            [
+                "au2608",
+                "au2610",
+                "au2612",
+                "au2702",
+                "au2704",
+                "ru2609",
+                "ru2701",
+                "ru2705",
+                "jd2609",
+                "jd2701",
+                "jd2705",
+                "p2609",
+                "p2701",
+                "p2705",
+            ],
+        )
+        self.assertEqual(reporting.PRODUCT_NAMES["p"], "棕榈油")
+        p = f.PRODUCTS["p"]
+        self.assertEqual(
+            (p.exchange, p.chain, p.night_end, p.multiplier, p.tick_size),
+            ("DCE", "oilseed", "2300", 10, 1),
+        )
+        self.assertEqual(self.b.cash, 3_000_000)
+        for key, value in {
+            "initial_margin": 0.20,
+            "product_margin": 0.30,
+            "portfolio_margin": 0.60,
+            "cash_reserve": 0.10,
+            "product_risk": 0.015,
+            "chain_risk": 0.02,
+            "portfolio_risk": 0.04,
+            "daily_loss": 0.015,
+            "halve_dd": 0.05,
+            "stop_dd": 0.08,
+            "stop_atr": 2,
+            "trail_start_atr": 2,
+            "trail_atr": 2.5,
+            "add_atr": 0.5,
+            "max_adds": 2,
+            "min_score": 75,
+            "fee": 4,
+            "slip_ticks": 1,
+            "margin": 0.15,
+            "max_lots": 50,
+        }.items():
+            self.assertEqual(f.CONFIG[key], value, key)
+        self.assertEqual(f._cost(self.s), 24)
+        for d in f.DIRECTIONS:
+            b = f.Book()
+            b.fill(b.request(self.s, d, 1, 100, "B", 0, 2, T), 1, 100, 2, T)
+            b.fill(b.request(self.s, d, 1, 100, "REV", None, 2, T), 1, 100 + d, 2, T)
+            self.assertEqual(b.equity + 6, b.cash)
+
+    def test_first_fill_and_activation_at_two_atr(self):
+        for d in f.DIRECTIONS:
+            p = self.position(d)
+            initial = 100 - 4 * d
+            self.assertEqual((p.first_price, p.first_atr, p.initial, p.stop), (100, 2, initial, initial))
+            p.trail(100 + 3 * d, 0.1)
+            self.assertFalse(p.trailing)
+            self.assertEqual((p.extreme, p.stop), (100 + 3 * d, initial))
+            p.trail(100 + 4 * d, 2)
+            self.assertTrue(p.trailing)
+            self.assertEqual(p.stop, 100 - d)
+            self.assertIsNone(p.target)
+            p.trail(100 - d, 1)
+            self.assertEqual((p.reason, p.target, p.stop), ("TS", 0, 100 - d))
+
+    def test_gold_activation_at_exact_tick(self):
+        gold = f.contract_spec("au2610", "20260701", 1, 2000)
+        for d in f.DIRECTIONS:
+            p = f.Position(gold, d, 900, 0.02)
+            p.increase(0, 1, 900, 0.02)
+            p.trail(900 + d * 0.02, 0.02)
+            self.assertFalse(p.trailing)
+            p.trail(900 + d * 0.04, 0.02)
+            self.assertTrue(p.trailing)
+            self.assertEqual(p.stop, round(900 - d * 0.02, 2))
+
+    def test_fractional_tick_boundary_for_activation_and_add(self):
+        gold = f.contract_spec("au2610", "20260701", 1, 2000)
+        for d, base, reached in ((1, 900.08, 900.16), (-1, 900.02, 899.94)):
+            before = round(reached - d * gold.tick, 2)
+            p = f.Position(gold, d, base, 0.04)
+            p.increase(0, 4, base, 0.04)
+            p.trail(before, 0.04)
+            self.assertFalse(p.trailing)
+            p.trail(reached, 0.04)
+            self.assertTrue(p.trailing)
+            self.assertEqual(p.stop, round(base - d * gold.tick, 2))
+
+            # 上一批实成价距计划价 0.08，恰好是该批委托 ATR 的一半。
+            first = base - d * 2
+            p = f.Position(gold, d, first, 0.16)
+            p.increase(0, 3, first, 0.16)
+            p.increase(1, 2, base, 0.16)
+            budget = self.b.budget(gold)
+            self.assertFalse(self.portfolio.profitable(p, before))
+            self.assertEqual(f.order_size(gold, d, before, 0.16, budget, p), (0, "浮盈或间距"))
+            self.assertTrue(self.portfolio.profitable(p, reached))
+            self.assertEqual(f.order_size(gold, d, reached, 0.16, budget, p), (1, "OK"))
+
+    def test_old_line_first_and_sl_until_it_moves(self):
+        for d in f.DIRECTIONS:
+            for started in (False, True):
+                p = self.position(d)
+                p.trail(100 + (4 if started else 3) * d, 10)
+                self.assertEqual(p.trailing, started)
+                self.assertEqual(p.initial, p.stop)
+                old = p.extreme
+                p.trail(p.initial - d, 0.1)
+                self.assertEqual((p.stop, p.extreme, p.target, p.reason), (p.initial, old, 0, "SL"))
+
+    def test_rounding_and_shrinking_atr_can_trigger_immediately(self):
+        for d in f.DIRECTIONS:
+            p = self.position(d)
+            p.trail(100 + 4 * d, 2.1)  # 候选 98.75 或 101.25，向保护外侧取整。
+            self.assertEqual(p.stop, 100 - 2 * d)
+            p.trail(100 + 5 * d, 6)
+            self.assertEqual((p.stop, p.extreme), (100 - 2 * d, 100 + 5 * d))
+            p.trail(100 + d, 1.2)
+            self.assertEqual((p.stop, p.reason, p.target), (100 + 2 * d, "TS", 0))
+            gold = f.contract_spec("au2610", "20260701", 1, 2000)
+            p = f.Position(gold, d, 100, 0.02)
+            p.trail(100 + 0.06 * d, 0.03)
+            self.assertEqual(p.stop, round(100 - 0.02 * d, 2))
+
+    def test_independent_stop_start_and_trail_parameters(self):
+        f.CONFIG.update(stop_atr=1.5, trail_start_atr=3, trail_atr=1)
+        for d in f.DIRECTIONS:
+            p = self.position(d)
+            p.trail(100 + 5 * d, 1)
+            self.assertEqual(p.stop, 100 - 3 * d)
+            p.trail(100 + 6 * d, 3)
+            self.assertEqual(p.stop, 100 + 3 * d)
+            p.trail(100 + 7 * d, None)
+            self.assertEqual(p.stop, 100 + 4 * d)
+            self.assertEqual(p.first_atr, 2)
+
+    def test_partial_add_reduce_day_and_round_do_not_move_anchor(self):
+        for d in f.DIRECTIONS:
+            sim = Simulation()
+            first = datetime(2026, 11, 20, 14, 55)
+            code = "p2705"
+            sim.on_tick(tick(first, code=code))
+            book = sim.portfolio.book
+            spec = sim.portfolio.markets[code].spec
+            order = book.request(spec, d, 6, 1000 + 2 * d, "B", 0, 2, first)
+            sim.submit(order)
+            sim.fill(1, 2, 1000)
+            sim.fill(1, 4, 1000 + d, "2")
+            p = book.positions[code]
+            self.assertEqual(
+                (p.first_price, p.first_atr, p.last_price, p.batches), (1000, 2, 1000 + d, [6])
+            )
+            p.trail(1000 + 4 * d, 3)
+            self.assertTrue(p.trailing)
+            p.trail(1000 + 20 * d, 2)
+            stop = p.stop
+            add = book.request(spec, d, 3, 1000 + 16 * d, "P", 1, 7, first)
+            sim.submit(add)
+            sim.fill(2, 3, 1000 + 16 * d)
+            self.assertEqual((p.last_price, p.last_atr, p.stop), (1000 + 16 * d, 7, stop))
+            p.frozen, p.reason, p.target = True, "RED", 6
+            sim.manage(code, True)
+            sim.fill(3, 3, 1000 + 16 * d)
+            self.assertTrue(p.reduced)
+            self.assertIsNone(p.target)
+            sim.on_tick(tick(first.replace(hour=21, minute=0), 1000 + 17 * d, code, "20261123"))
+            self.assertEqual(
+                (p.first_price, p.first_atr, p.extreme, p.stop), (1000, 2, 1000 + 20 * d, stop)
+            )
+            self.assertTrue(p.trailing)
+            sim.on_tick(tick(first.replace(hour=21, minute=1), stop, code, "20261123"))
+            sim.fill(4, 6, stop)
+            self.assertNotIn(code, book.positions)
+            order = book.request(spec, -d, 1, 900, "B", 0, 5, sim.portfolio.now)
+            sim.submit(order)
+            sim.fill(5, 1, 900)
+            q = book.positions[code]
+            self.assertEqual(
+                (q.first_price, q.first_atr, q.extreme, q.stop, q.trailing),
+                (900, 5, 900, 900 + 10 * d, False),
+            )
+
+    def test_signed_score_boundaries(self):
+        self.assertEqual(f._score_direction(0), 0)
+        for d in (1, -1):
+            for value, expected in ((74.99, 0), (75, 0), (75.01, d), (100, d)):
+                self.assertEqual(f._score_direction(d * value), expected)
+            # 横盘后第一根跳动，慢斜率未达标，其他分项仍可产生方向。
+            rows = [f.Bar(T + i * 60 * M, 100, 101, 99, 100, 100, i + 1) for i in range(59)]
+            self.assertIsNone(f.trend(rows))
+            self.assertIsNone(f.trend(rows + [rows[-1]._replace(oi=0)]))
+            px = 100 + 3 * d
+            rows.append(f.Bar(T + 59 * 60 * M, px, px + 1, px - 1, px, 50, 60))
+            hour = f.trend(rows)
+            self.assertLess(abs(hour.s10), f.CONFIG["slope"])
+            self.assertEqual(hour.scores, {d: 60, -d: 0})
+            self.assertEqual(hour.direction_score, d * 80)
+            self.assertEqual(hour.kinds, {d: "B"})
+            with patch.dict(f.CONFIG, min_score=80):
+                self.assertFalse(f.trend(rows).kinds)
+            # 放量只改变单侧排序分。持仓量不增长时方向净分从 60 降至 50。
+            rows[-1] = rows[-1]._replace(volume=150)
+            self.assertEqual(f.trend(rows).scores, {d: 75, -d: 15})
+            self.assertEqual(f.trend(rows).direction_score, hour.direction_score)
+            rows[-1] = rows[-1]._replace(oi=59)
+            self.assertAlmostEqual(f.trend(rows).direction_score, d * 50 * 100 / 75)
+            self.assertFalse(f.trend(rows).kinds)
+
+    def test_score_without_hour_alignment_still_needs_minute_breakout(self):
+        for d in (1, -1):
+            rows = []
+            for i, step in enumerate([0] * 50 + [2] * 3 + [0] * 6 + [6]):
+                px = 100 + d * step
+                rows.append(f.Bar(T - (60 - i) * 60 * M, px, px + 1, px - 1, px, 100, i + 1))
+            hour = f.trend(rows)
+            self.assertEqual(sum(b.close for b in rows[-5:]) / 5, hour.slow)
+            self.assertEqual(hour.kinds, {d: "B"})
+            series = f.Series("2300")
+            series.hour, series.valid = hour, True
+            start = T.replace(hour=9)
+            for i in range(1, 22):
+                series.append(f.Bar(start + i * M, 100, 101, 99, 100, 100, 60))
+            self.assertIsNone(series.signal(CODE))
+            px = 100 + 2 * d
+            series.append(f.Bar(start + 22 * M, px, px, px, px, 100, 60))
+            signal = series.signal(CODE)
+            self.assertEqual((signal.direction, signal.kind, signal.score), (d, "B", 75))
+
+    def test_hour_mirror_and_dedup(self):
+        for d in (1, -1):
+
+            def bar(i, price):
+                return f.Bar(T + i * M, price, price + 1, price - 1, price, 100, i + 2)
+
+            rows = [bar(i, 100 + d * i) for i in range(60)]
+            h = f.trend(rows)
+            self.assertEqual(h.scores[d], 75)
+            self.assertAlmostEqual(h.direction_score, d * 65 * 100 / 75)
+            self.assertEqual(h.kinds, {d: "B"})
+            self.assertAlmostEqual(h.adx, 100)
+            flat = f.trend([bar(i, 100) for i in range(60)])
+            self.assertFalse(flat.kinds)
+            self.assertEqual(flat.direction_score, 0)
+            x = f.Series("2300")
+            for i in range(15):
+                x.append(bar(i + 1, 100))
+            for i in range(20):
+                x.append(bar(i + 31, 100))
+            x.hour, x.valid = h, True
+            x.append(bar(51, 100 + 2 * d))
+            signal = x.signal(CODE)
+            self.assertEqual((signal.direction, signal.score), (d, 75))
+            self.assertIsNone(x.signal(CODE))
+            x.append(bar(52, 100 + 4 * d))
+            self.assertIsNone(x.signal(CODE))
+            x.hour = h._replace(kinds={d: "P"}, turns={d: T})
+            self.assertEqual(x.signal(CODE).kind, "P")
+            self.assertIsNone(x.signal(CODE))
+
+    def test_missing_minute_and_rearm(self):
+        x = f.Series("2300")
+        for j in range(1, 16):
+            x.append(f.Bar(T + j * M, 100, 100, 100, 100, 10, 10))
+        for j in range(31, 50):
+            x.append(f.Bar(T + j * M, 100, 100, 100, 100, 10, 10))
+        x.valid = True
+        x.hour = f.Trend(T, 100, 99, 4, 0.2, 0.2, 30, 1, {1: 90, -1: 15}, {1: "B"}, {}, 100)
+        for j in range(50, 58):
+            px = 51 + j
+            x.append(f.Bar(T + j * M, px, px, px, px, 10, 10))
+            self.assertEqual(bool(x.signal(CODE)), j == 50)
+        x.append(f.Bar(T + 59 * M, 110, 110, 110, 110, 10, 10))
+        self.assertFalse(x.valid)
+        self.assertIsNone(x.signal(CODE))
+
+    def test_pullback_expires(self):
+        # 先缓升，再局部回落，快斜率转正时慢线仍然向上。
+        prices = list(range(100, 160)) + [158, 157, 156, 155, 154, 159, 162, 165, 166, 167, 168]
+        for d in (1, -1):
+            rows = []
+            events = []
+            for i, px in enumerate(prices):
+                price = 200 + d * (px - 100)
+                rows.append(f.Bar(T + i * M, price, price + 1, price - 1, price, 100, i + 1))
+                h = f.trend(rows)
+                if h and h.kinds.get(d) == "P":
+                    events.append(h.turns[d])
+                    if len(events) == 2:
+                        self.assertEqual(h.direction_score, 100 * d)
+            self.assertEqual(len(events), 2)
+            self.assertEqual(events[0], events[1])
+            self.assertEqual(h.kinds.get(d), "B")
+
+    def test_pythonlab_start_and_no_live_trading(self):
+        with self.assertRaises(RuntimeError):
+            f.V2().submit(None)
+        with self.assertRaises(RuntimeError):
+            self.sim.on_start()
+        calls = {}
+        modules = {
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, BacktestingFrame=object, run=lambda **kw: calls.update(kw)
+            ),
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, QUANTFAIR_ACCESS_KEY="test", QUANTFAIR_ACCESS_SECRET="example"),
+        ):
+            reporting.run_backtest(f)
+        self.assertTrue(calls["strategy_cls"].backtest_enabled)
+        self.assertEqual(calls["initial_capital"], 3_000_000)
+        self.assertEqual((calls["start_date"], calls["end_date"]), (reporting.REPLAY_FROM, f.END))
+        params = calls["strategy_params"]
+        self.assertEqual(params.exchange.split(";"), ["SHFE"] * 8 + ["DCE"] * 6)
+        self.assertEqual(params.instrument_id.split(";"), list(f.contracts()))
+
+    def test_midnight_client_hours_and_night_ends(self):
+        start = T.replace(hour=21)
+        for p, length in {"au": 330, "ru": 120, "jd": 0, "p": 120}.items():
+            series = f.Series(f.PRODUCTS[p].night_end)
+            for i in range(1, 332):
+                series.append(f.Bar(start + i * M, 100, 101, 99, 100, 10, 1000))
+            self.assertEqual(len(series.history), length // 60, p)
+            self.assertIsNone(f._slot(start + (length + 1) * M, series.night))
+            if length:
+                self.assertEqual(f.session_start(start + length * M, series.night), start)
+            if length >= 180:
+                self.assertEqual(series.history[2].time, start + 180 * M)
+        self.assertTrue(f._slot(start + 301 * M, "0230")[2])
+
+    def test_session_anchors_night_and_tail(self):
+        self.assertEqual(f._slot(T, "2300"), (60, 15, False))
+        self.assertEqual(f._slot(T + 75 * M, "2300"), (120, 15, False))
+        self.assertEqual(f._slot(T + 255 * M, "2300"), (180, 45, False))
+        self.assertTrue(f._slot(T + 256 * M, "2300")[2])
+        self.assertIsNone(f._slot(T + 20 * M, "2300"))
+        self.assertEqual(f._slot(T.replace(hour=0), "0230"), (180, 150, False))
+        self.assertTrue(f._slot(T.replace(hour=2, minute=16), "0230")[2])
+        self.sim.on_tick(tick(T.replace(hour=21), day="20260702", volume=40))
+        self.sim.on_tick(tick(T.replace(hour=21, second=59), day="20260702", volume=45))
+        self.b.paused = True
+        self.sim.on_tick(tick(T + timedelta(days=1), volume=70))
+        market = self.portfolio.markets[CODE]
+        self.assertTrue(self.b.paused)
+        self.assertEqual(market.series.minutes[-1].volume, 45)
+        self.assertEqual(market.bar.volume, 25)
+
+    def test_volume_leader_per_product_and_ties(self):
+        stamp = T.replace(hour=14, minute=55)
+        high = f.Snapshot(10000, 100000, 20001, stamp)
+        low = f.Snapshot(50000, 900000, 20000, stamp)
+        candidates = {CODE: low, "p2701": high, "jd2609": low}
+        for group in (candidates, dict(reversed(candidates.items()))):
+            self.assertEqual(f.previous_leaders(group, "20260702"), {"p": "p2701", "jd": "jd2609"})
+        high.volume = low.volume
+        self.assertEqual(f.previous_leaders(candidates, "20260702")["p"], CODE)
+        high.volume += 1
+        high.stamp -= M
+        self.assertEqual(f.previous_leaders(candidates, "20260702")["p"], CODE)
+
+    def test_previous_day_only_and_no_spliced_months(self):
+        yesterday = T.replace(hour=14, minute=59) - timedelta(days=1)
+        self.sim.on_tick(tick(yesterday, price=1010))
+        self.sim.on_tick(tick(yesterday, price=1000, code="p2701"))
+        self.sim.on_tick(tick(T, price=1500, code="p2701", oi=500000, volume=999999))
+        self.assertEqual(self.portfolio.main, {"p": CODE})
+        self.assertEqual(self.portfolio.markets[CODE].series.minutes[-1].close, 1010)
+        self.assertEqual(self.portfolio.markets["p2701"].series.minutes[-1].close, 1000)
+        self.assertFalse(self.sim.orders)
+        self.assertFalse(
+            f.previous_leaders({CODE: f.Snapshot(50000, 1000000, 20000, yesterday)}, "20260801")
+        )
+
+    def test_one_reduction_then_full_exit_and_cooldown(self):
+        f.CONFIG["slip_ticks"] = 0
+        for direction in (1, -1):
+            sim = Simulation()
+            sim.on_tick(tick())
+            book = sim.portfolio.book
+            for layer, count in enumerate((3, 2, 1)):
+                order = book.request(self.s, direction, count, 1000, "B", layer, 4, T)
+                sim.submit(order)
+                sim.fill(layer + 1, count, 1000 + direction * (0, 10, 13)[layer])
+                book.positions[CODE].stop = 1000 + direction * (5, 10, 10)[layer]
+            position = book.positions[CODE]
+            self.assertEqual(position.batches, [3, 2, 1])
+            hour = f.Trend(T, 1000, 1000, 4, -direction, direction, 20, 0, {}, {}, {}, 0)
+            bars = [f.Bar(T, 1000, 1001, 999, 1000, 1, 1)] * 5 + [
+                f.Bar(T, 1000, 1002, 998, 1000 - 2 * direction, 1, 1)
+            ]
+            position.review(hour, bars)
+            self.assertEqual((position.reason, position.target), ("RED", 5))
+            sim.manage(CODE, True)
+            sim.fill(4, 1, 1000)
+            position.review(hour, bars)
+            self.assertTrue(position.reduced and position.frozen)
+            self.assertIsNone(position.target)
+            position.review(hour._replace(time=T + 60 * M, close=1000 - direction), bars)
+            self.assertEqual((position.reason, position.target), ("TF", 0))
+            sim.manage(CODE, True)
+            self.assertEqual(sim.orders[-1][1]["volume"], 5)
+            sim.fill(5, 5, 1000)
+            self.assertFalse(book.positions)
+            self.assertEqual(book.cooldown["p"], T)
+            book.attribution.mark(book, "20260701")
+            self.assertAlmostEqual(
+                sum(row.net for row in book.attribution.rows.values()), book.cash - 3_000_000
+            )
+            sim.finish()
+            data = sim.portfolio.report.data()
+            (trade,) = data["trades"]
+            self.assertEqual([e["left"] for e in trade["fills"]], [3, 5, 6, 5, 0])
+            opening, closing = ("买入", "卖出") if direction > 0 else ("卖出", "买入")
+            self.assertEqual([e["order_side"] for e in trade["fills"]], [opening] * 3 + [closing] * 2)
+            self.assertAlmostEqual(trade["net"], book.equity - 3_000_000)
+            self.assertAlmostEqual(trade["fees"], book.fees)
+            self.assertEqual(trade["side"], f.side(direction))
+            self.assertAlmostEqual(data["days"][0]["net"]["p" + f.side(direction)], trade["net"])
+            single = self.position(direction)
+            single.review(hour, bars)
+            self.assertIsNone(single.target)
+            self.assertTrue(single.frozen)
+            single.review(hour._replace(s10=-direction, close=1000 - direction), bars)
+            self.assertEqual(single.reason, "REV")
+
+    def test_neutral_cancels_entry_but_late_partial_fill_keeps_its_score(self):
+        for d in (1, -1):
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.portfolio.main = {"p": CODE}
+            series = self.portfolio.markets[CODE].series
+            series.valid = True
+            series.hour = f.Trend(T, 1000, 1000, 4, d, d, 20, 0, {d: 80, -d: 20}, {d: "B"}, {}, 80 * d)
+            order = self.b.request(self.s, d, 2, 1000, "B", 0, 4, T)
+            order.score = series.hour.scores[d]
+            self.sim.submit(order)
+            self.sim.manage(CODE, True)
+            self.assertFalse(self.sim.cancels)
+            series.hour = series.hour._replace(kinds={}, scores={1: 20, -1: 20}, direction_score=0)
+            self.sim.manage(CODE, True)
+            self.assertEqual(self.sim.cancels, [1])
+            self.sim.on_cancel(SimpleNamespace(order_id=1, instrument_id=CODE, cancel_volume=1))
+            self.assertIn(order.ref, self.b.pending)
+            self.sim.fill(1, 1, 1000)
+            self.assertFalse(self.b.pending)
+            # 空仓撤单后才收到成交，按既有异常退出规则清理，仍记录原信号分。
+            position = self.b.positions[CODE]
+            self.assertEqual((position.reason, position.target), ("EX", 0))
+            self.assertEqual(self.b.executions[-1]["score"], 80)
+
+    def test_cancel_before_partial_trade_and_duplicate_callback(self):
+        self.sim.on_tick(tick())
+        order = self.b.request(self.s, 1, 3, 1000, "B", 0, 4, T)
+        self.sim.submit(order)
+        self.sim.on_cancel(SimpleNamespace(order_id=1, instrument_id=CODE, cancel_volume=1))
+        self.assertIn(order.ref, self.b.pending)
+        self.sim.fill(1, 1, 1000)
+        self.sim.fill(1, 1, 1000)
+        self.assertEqual(self.b.positions[CODE].qty, 1)
+        self.sim.fill(1, 1, 1000, "2")
+        self.assertEqual(self.b.positions[CODE].batches, [2])
+        self.assertFalse(self.b.pending)
+        self.sim.finish()
+        report = self.portfolio.report.data()
+        self.assertEqual(len(report["trades"][0]["fills"]), 2)
+        self.assertEqual(report["days"][0]["holdings"][0]["qty"], 2)
+        self.assertEqual(report["days"][0]["net"]["p多"], -4)
+        self.assertIn("期末仍有持仓", "".join(report["warnings"]))
+
+    def test_blank_trade_id_allows_partial_fills_and_deduplicates_after_completion(self):
+        self.sim.on_tick(tick())
+        request = self.b.request(self.s, 1, 3, 1000, "B", 0, 2, T)
+        self.sim.submit(request)
+        self.sim.on_order(
+            SimpleNamespace(order_id=1, instrument_id=CODE, traded_volume=2, status="部成部撤")
+        )
+        self.assertFalse(self.b.positions)
+        with self.assertRaisesRegex(ValueError, "无效成交"):
+            self.sim.fill(1, 3, 1000, "")
+        self.assertFalse(self.b.positions)
+        self.sim.fill(1, 1, 1000, "")
+        self.assertIn(request.ref, self.b.pending)
+        self.sim.fill(1, 1, 1000, "")
+        self.assertFalse(self.b.pending)
+        self.sim.fill(1, 1, 1000, "")
+        self.assertEqual((self.b.positions[CODE].qty, self.b.fees), (2, 4))
+        self.assertEqual(len(self.b.executions), 2)
+
+    def test_terminal_report_cannot_change_holdings_and_duplicates_are_ignored(self):
+        self.sim.on_tick(tick())
+        order = self.b.request(self.s, -1, 3, 1000, "P", 0, 2, T)
+        self.sim.submit(order)
+        done = SimpleNamespace(order_id=1, instrument_id=CODE, traded_volume=3, status="全部成交")
+        self.sim.on_order(done)
+        self.sim.on_order(done)
+        self.assertEqual((self.b.fees, self.b.positions), (0, {}))
+        self.assertIn(order.ref, self.b.pending)
+        self.sim.fill(1, 1, 1000, "A")
+        self.sim.fill(1, 1, 1000, "A")
+        self.sim.fill(1, 2, 999, "B")
+        self.sim.on_order(done)
+        self.sim.fill(1, 2, 999, "B")
+        self.assertFalse(self.b.pending or self.sim.by_id)
+        self.assertEqual((self.b.positions[CODE].qty, self.b.fees), (3, 6))
+        self.assertEqual(
+            (self.b.positions[CODE].first_price, self.b.positions[CODE].last_price), (1000, 999)
+        )
+
+    def test_conflicting_terminal_reports_keep_reservation(self):
+        self.sim.on_tick(tick())
+        order = self.b.request(self.s, 1, 3, 1000, "P", 0, 2, T)
+        self.sim.submit(order)
+        self.sim.on_order(
+            SimpleNamespace(order_id=1, instrument_id=CODE, traded_volume=2, status="部成部撤")
+        )
+        with self.assertRaisesRegex(RuntimeError, "委托与成交不一致"):
+            self.sim.on_cancel(SimpleNamespace(order_id=1, instrument_id=CODE, cancel_volume=3))
+        self.assertIn(order.ref, self.b.pending)
+        self.assertEqual(order.expected, 2)
+        self.assertFalse(self.b.positions)
+        self.sim.fill(1, 2, 1000)
+        self.assertFalse(self.b.pending)
+
+    def test_synchronous_blank_callback_after_completion_does_not_reopen_order(self):
+        self.sim.on_tick(tick())
+
+        def send_order(**kwargs):
+            event = SimpleNamespace(order_id=42, instrument_id=CODE, volume=2, price=1000)
+            self.sim.on_trade(event)
+            self.sim.on_trade(event)
+            return event.order_id
+
+        self.sim.send_order = send_order
+        self.sim.submit(self.b.request(self.s, -1, 2, 1000, "B", 0, 2, T))
+        self.assertEqual((self.b.positions[CODE].qty, self.b.fees), (2, 4))
+        self.assertFalse(self.b.pending or self.sim.by_id)
+
+    def test_report_roll_uses_same_contract_and_ignores_missing_close(self):
+        end = T.replace(hour=15)
+        for i, (old, new) in enumerate([(1000, 1600), (1010, 1500), (1030, 1470)]):
+            stamp = end + timedelta(days=i)
+            self.sim.on_tick(tick(stamp, old, CODE, oi=30000 if i == 0 else 10000))
+            self.sim.on_tick(tick(stamp, new, "p2701", oi=20000))
+        self.sim.on_tick(tick(T + timedelta(days=5), 1400, "p2701"))
+        self.sim.finish()
+        days = self.portfolio.report.days
+        self.assertEqual(days[0]["market"], {})
+        self.assertAlmostEqual(days[1]["market"]["p"], 0.01)
+        self.assertEqual(days[2]["leaders"]["p"], "p2701")
+        self.assertAlmostEqual(days[2]["market"]["p"], -0.02)
+        self.assertEqual(days[3]["market"], {})
+
+    def test_report_turns_neutral_and_reselection(self):
+        report = self.portfolio.report
+        self.sim.on_tick(tick())
+        self.portfolio.main = {"p": CODE}
+        report.begin_day(self.portfolio)
+        for i, d in enumerate((1, 1, 0, 1, -1, 0, 0, -1)):
+            stamp = T + i * 60 * M
+            hour = SimpleNamespace(
+                time=stamp,
+                kinds={d: "B"} if d else {},
+                scores={1: 45 + 30 * d, -1: 45 - 30 * d},
+                direction_score=80 * d,
+            )
+            bar = SimpleNamespace(time=stamp, close=1000 + i)
+            report.record_hour("20260701", CODE, bar, hour)
+            report.record_hour("20260701", "p2701", bar, hour)
+        self.assertEqual(
+            [(e["prior"], e["side"], e["price"]) for e in report.turns],
+            [
+                (None, "多", 1000),
+                ("多", "观望", 1002),
+                ("观望", "多", 1003),
+                ("多", "空", 1004),
+                ("空", "观望", 1005),
+                ("观望", "空", 1007),
+            ],
+        )
+        self.assertEqual(report.turns[-1]["long"], 15)
+        self.assertEqual(report.turns[-1]["direction_score"], -80)
+        self.assertEqual([h[5] for h in report.hours if h[2] == CODE], [80, 80, 0, 80, -80, 0, 0, -80])
+        self.assertEqual(
+            [h[6:] for h in report.hours if h[2] == CODE],
+            [[75, 15], [75, 15], [45, 45], [75, 15], [15, 75], [45, 45], [45, 45], [15, 75]],
+        )
+        self.assertTrue(all(len(h) == 4 for h in report.hours if h[2] != CODE))
+        self.assertFalse(report.fills)
+        self.portfolio.main.clear()
+        report.begin_day(self.portfolio)
+        self.portfolio.main = {"p": CODE}
+        report.begin_day(self.portfolio)
+        bar.time += timedelta(days=1)
+        report.record_hour("20260702", CODE, bar, None)
+        self.assertEqual(len(report.hours[-1]), 4)
+        self.assertEqual(len(report.turns), 6)
+        bar.time += 60 * M
+        hour.time = bar.time
+        hour.kinds = {}
+        hour.direction_score = 0
+        report.record_hour("20260702", CODE, bar, hour)
+        self.assertIsNone(report.turns[-1]["prior"])
+        self.assertEqual(report.turns[-1]["side"], "观望")
+        self.assertEqual(report.hours[-1][4:], ["观望", 0, 15, 75])
+
+    def test_shared_windows_layout_without_report_in_client(self):
+        src = Path(f.__file__).parent
+        modules = {
+            "pythongo": SimpleNamespace(),
+            "pythongo.base": base,
+            "reports_v2": None,
+            "fetch_data_v2": None,
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, BacktestingFrame=object, run=Mock()
+            ),
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(sys.modules, modules),
+            patch.object(sys, "path", [folder, *sys.path]),
+            patch.dict(
+                os.environ,
+                QUANTFAIR_ACCESS_KEY="fake",
+                QUANTFAIR_ACCESS_SECRET="fake",
+                V2_OPEN_REPORT="0",
+            ),
+        ):
+            root = Path(folder)
+            (root / "self_strategy").mkdir()
+            shutil.copy(src / "configs_v2.py", root)
+            shutil.copy(f.__file__, root / "self_strategy/V2.py")
+            sys.modules.pop("configs_v2")
+            client = importlib.import_module("self_strategy.V2")
+            self.assertIsNone(client.V2().portfolio.report)
+            self.assertFalse(client.V2().backtest_enabled)
+            self.assertEqual(Path(sys.modules["configs_v2"].__file__).parent, root)
+            shutil.copy(src / "fetch_data_v2.py", root)
+            sys.modules.pop("fetch_data_v2")
+            shutil.copy(src / "reports_v2.py", root)
+            runpy.run_path(str(root / "reports_v2.py"), run_name="__main__")
+            engine = modules["pythongo.backtesting.engine"].run
+            lab = engine.call_args.kwargs["strategy_cls"]
+            self.assertEqual(Path(sys.modules["fetch_data_v2"].__file__).parent, root)
+            self.assertIsInstance(lab, client.V2)
+            self.assertTrue(lab.backtest_enabled)
+            self.assertIsNotNone(lab.portfolio.report)
+            self.assertFalse((root / "backtest_reports").exists())
+            # 四文件同级时，直接执行策略文件也只创建一个模拟实例。
+            shutil.copy(src / "strategies_v2.py", root)
+            sys.modules.pop("reports_v2")
+            engine.reset_mock()
+            runpy.run_path(str(root / "strategies_v2.py"), run_name="__main__")
+            engine.assert_called_once()
+            lab = engine.call_args.kwargs["strategy_cls"]
+            self.assertTrue(lab.backtest_enabled)
+            self.assertEqual(type(lab).__name__, "V2")
+            self.assertIsNotNone(lab.portfolio.report)
+
+    def test_report_trading_day_floating_and_end_boundary(self):
+        for direction in (1, -1):
+            sim = Simulation()
+            stamp = T.replace(hour=21)
+            sim.on_tick(tick(stamp, day="20260702"))
+            order = sim.portfolio.book.request(self.s, direction, 1, 1000, "P", 0, 4, stamp)
+            sim.submit(order)
+            sim.fill(1, 1, 1000)
+            sim.on_tick(tick(stamp + M, 1000 + direction * 5, day="20260702"))
+            sim.on_tick(tick(datetime.fromisoformat(f.END).replace(hour=10), 950))
+            sim.finish()
+            sim.finish()
+            data = sim.portfolio.report.data()
+            (row,) = data["days"]
+            self.assertEqual(row["day"], "20260702")
+            self.assertEqual(row["net"], {"p" + f.side(direction): 48})
+            self.assertEqual(row["equity"], 3000048)
+            self.assertEqual(row["holdings"][0]["floating"], 50)
+            self.assertEqual(data["trades"][0]["fills"][0]["day"], row["day"])
+            self.assertAlmostEqual(data["maxDD"], 2 / 3_000_000)
+
+    def test_report_main_writes_once_no_credentials_or_warmup(self):
+        def replay(strategy_cls, **kwargs):
+            strategy_cls.on_start()
+            strategy_cls.on_tick(tick(datetime(2026, 5, 19, 10)))
+            strategy_cls.on_tick(tick())
+            strategy_cls.on_stop()
+
+        modules = {
+            "pythongo.backtesting.engine": SimpleNamespace(
+                Engine=EngineStub, BacktestingFrame=object, run=replay
+            ),
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(reporting, "__file__", str(Path(folder) / "V2.py")),
+            patch.dict(sys.modules, modules),
+            patch.dict(
+                os.environ,
+                QUANTFAIR_ACCESS_KEY="fake_key",
+                QUANTFAIR_ACCESS_SECRET="fake_secret",
+                V2_OPEN_REPORT="1",
+            ),
+            patch.dict(f.CONFIG, max_adds=1),
+            patch("webbrowser.open") as browser,
+        ):
+            parameters = f.CONFIG.copy()
+            reporting.run_backtest(f)
+            self.assertEqual(f.CONFIG, parameters)
+            (report,) = (Path(folder) / "backtest_reports").glob("V2_[0-9]*.html")
+            browser.assert_called_once_with(report.resolve().as_uri())
+            html = report.read_text(encoding="utf-8")
+            self.assertNotIn("fake_key", html)
+            self.assertNotIn("fake_secret", html)
+            self.assertNotIn("fake_key", self.output.getvalue())
+            self.assertNotIn("fake_secret", self.output.getvalue())
+            data = json.loads(html.split('id="report-data">')[1].split("</script>")[0])
+            self.assertEqual([d["day"] for d in data["days"]], ["20260701"])
+            self.assertIsNone(data["sharpe"])
+            self.assertIn("没有成交", "".join(data["warnings"]))
+            self.assertEqual(data["settings"]["max_adds"], 1)
+            self.assertEqual(data["settings"]["min_score"], 75)
+            self.assertNotIn(
+                "</script><script>bad", reporting.report_html({"data": "</script><script>bad"})
+            )
+            browser.reset_mock()
+            os.environ["V2_OPEN_REPORT"] = "0"
+            reporting.run_backtest(f)
+            browser.assert_not_called()
+            self.assertEqual(len(list(report.parent.glob("*.html"))), 2)
+
+    def test_full_warmup_to_next_tick_fill_both_directions(self):
+        for direction in (1, -1):
+            sim = Simulation()
+            for i in range(20):
+                stamp = T.replace(hour=9) - timedelta(days=20 - i)
+                volume = 0
+                for start, length in ((0, 75), (90, 60), (270, 90)):
+                    for j in range(length):
+                        volume += 100
+                        stamp_tick = stamp + (start + j) * M + timedelta(seconds=59)
+                        price = 1000 + direction * (3 * i + min(2, (volume // 100 - 1) // 60))
+                        sim.on_tick(tick(stamp_tick, price, volume=volume, oi=20000 + volume))
+            # 第 20 日之后已预热。下一日先走 20 根整理，随后一分钟突破。
+            stamp = T.replace(hour=9)
+            price = 1000 + direction * 59
+            for j in range(21):
+                sim.on_tick(tick(stamp + j * M + timedelta(seconds=59), price, volume=100 * (j + 1)))
+            self.assertTrue(sim.portfolio.markets[CODE].series.valid)
+            self.assertGreaterEqual(len(sim.portfolio.markets[CODE].series.history), 60)
+            sim.on_tick(tick(stamp + 21 * M + timedelta(seconds=59), price + direction * 2, volume=2200))
+            self.assertFalse(sim.orders)
+            sim.on_tick(tick(stamp + 22 * M, price + direction * 2, volume=2300))
+            self.assertEqual(len(sim.orders), 1)
+            self.assertFalse(sim.portfolio.book.positions)
+            self.assertEqual(sim.orders[0][1]["order_direction"], "buy" if direction > 0 else "sell")
+            sim.fill(1, 1, price + direction * 2)
+            self.assertEqual(sim.portfolio.book.positions[CODE].qty, 1)
+            sim.on_stop()
+            self.assertTrue(sim.portfolio.report.hours)
+            self.assertEqual(sim.portfolio.report.turns[-1]["side"], f.side(direction))
+
+    def test_ranking_reserves_funds_before_next_quotes(self):
+        f.CONFIG["capital"] = 100_000
+        self.reset_simulation()
+        f.CONFIG["portfolio_margin"] = 0.016
+        for code in (CODE, "jd2609"):
+            self.sim.on_tick(tick(T.replace(hour=9, minute=20, second=59), price=1002, code=code))
+            market = self.portfolio.markets[code]
+            self.portfolio.main[code[:-4]] = code
+            series = market.series
+            for j in range(20):
+                series.append(
+                    f.Bar(T.replace(hour=9) + (j + 1) * M, 1000, 1000, 1000, 1000, 100, 10000),
+                    "20260701",
+                )
+            score = 90 if code == "jd2609" else 70
+            series.hour = f.Trend(
+                T - 60 * M,
+                1000,
+                999,
+                2,
+                1,
+                1,
+                30,
+                1,
+                {1: score, -1: score - 65},
+                {1: "B"},
+                {},
+                65 * 100 / 75,
+            )
+            series.valid = True
+        self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002))
+        self.assertFalse(self.sim.orders)
+        (order,) = self.b.pending.values()
+        self.assertEqual(order.spec.code, "jd2609")
+        self.assertEqual(self.b.stats["保证金"], 1)
+        self.sim.on_tick(tick(T.replace(hour=9, minute=21), price=1002, code="jd2609"))
+        self.assertEqual(self.sim.orders[0][1]["volume"], 1)
+
+    def test_six_calendar_months_synthetic_ticks(self):
+        """跨整个默认区间，用人工工作日和报价检查换月、预热与期末记账，不测收益。"""
+        day = datetime.fromisoformat(reporting.REPLAY_FROM)
+        leaders = set()
+        while day < datetime.fromisoformat(f.END):
+            if day.weekday() < 5:
+                month = "2609" if day.month < 7 else "2701" if day.month < 11 else "2705"
+                code = "p" + month
+                for minute in range(60):
+                    price = 1000 + day.day + minute // 10
+                    stamp = day.replace(hour=9, minute=minute, second=59)
+                    self.sim.on_tick(tick(stamp, price, code, volume=minute * 100 + 100))
+                self.sim.on_tick(tick(day.replace(hour=15), price, code, volume=20000))
+                if "p" in self.portfolio.main:
+                    leaders.add(self.portfolio.main["p"])
+            day += timedelta(days=1)
+        self.assertEqual(leaders, {CODE, "p2701", "p2705"})
+        self.assertEqual(self.portfolio.day, "20261221")
+        self.assertEqual(set(self.b.attribution.windows), {"前段", "末段"})
+        self.assertGreater(len(self.portfolio.markets["p2701"].series.history), 60)
+        self.assertGreater(len(self.portfolio.activity), 0)
+        self.sim.on_stop()
+
+    def test_budget_limits_and_remaining_risk_halved(self):
+        budget = f.Budget(100_000, 100_000, 0, 0, 0, 1)
+        for d in f.DIRECTIONS:
+            limits = {}
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget, limits=limits), (13, "OK"))
+            self.assertEqual(
+                limits,
+                {
+                    "单笔上限": 50,
+                    "首仓保证金": 13,
+                    "品种保证金": 20,
+                    "组合保证金": 40,
+                    "现金留存": 60,
+                    "品种风险": 23,
+                    "产业链风险": 31,
+                    "组合风险": 62,
+                },
+            )
+            self.assertEqual(f.size_note(limits, 13, "OK"), "首仓保证金")
+            # 以限价重估原有 13 手。品种上限一共 20 手，不能再加 20 手。
+            p = self.position(d, 1000 - 20 * d, qty=13)
+            p.stop = 1000 - 4 * d
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget, p), (7, "OK"))
+            # 每手从市价到保护价的回吐为 40 元，另加 24 元成本，整笔浮盈不抵扣。
+            self.assertEqual(f._risk(self.s, d, 1000, p.stop), 64)
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(factor=0.5), p), (5, "OK"))
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(available=11_500))[0], 1)
+            self.assertEqual(
+                f.order_size(self.s, d, 1000, 2, budget._replace(margin=58_501)), (0, "保证金")
+            )
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(chain=1936))[0], 1)
+            self.assertEqual(
+                f.order_size(self.s, d, 1000, 2, budget._replace(risk=3937)), (0, "回撤预算")
+            )
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(factor=0)), (0, "暂停"))
+
+    def test_pending_margin_chain_and_partial_with_actual_fills(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            b = self.b
+            r = b.request(self.s, d, 6, 1000, "B", 0, 2, T)
+            same_chain = self.s._replace(code="p2701")
+            before = b.budget(same_chain)
+            self.assertEqual(
+                (before.margin, before.available, before.risk, before.chain), (9000, 2_991_000, 384, 384)
+            )
+            self.assertEqual(b.budget(self.s._replace(chain="eggs")).chain, 0)
+            b.fill(r, 2, 1000, 4, T)
+            self.portfolio.revalue()
+            self.assertEqual(
+                b.budget(same_chain), before._replace(equity=2_999_996, available=2_990_996)
+            )
+            self.assertEqual(b.budget(self.s).risk, 4 * 64)
+            # 在途平仓不提前释放存量。
+            b.pending.pop(r.ref)
+            b.request(self.s, d, 1, 1000, "SL", None, 2, T)
+            self.assertEqual((b.budget(same_chain).margin, b.budget(same_chain).risk), (3000, 128))
+
+    def test_palm_oil_capacity_from_guide_at_fixed_equity(self):
+        # 对照策略说明的手数算例。多空报价不同，按保证金计算的可加手数也不同。
+        spec = f.contract_spec(CODE, "20260701", 5000, 10000)
+        for d, extra in ((1, 26), (-1, 27)):
+            book = f.Book()
+            limits = {}
+            qty, reason = f.order_size(spec, d, 8000, 45, book.budget(spec), limits=limits)
+            self.assertEqual((qty, reason, f.size_note(limits, qty, reason)), (48, "OK", "品种风险"))
+            position = book.positions[CODE] = f.Position(spec, d, 8000, 45)
+            position.increase(0, qty, 8000, 45)
+            self.assertEqual(f._risk(spec, d, 8000, position.stop), 924)
+            position.trail(8000 + d * 200, 45)
+            position.trail(8000 + d * 100, 45)
+            self.assertEqual(position.stop, 8000 + d * 87)
+            book.margin = f._margin(spec, d, position.mark) * qty
+            book.available = book.equity - book.margin
+            limits = {}
+            lots, reason = f.order_size(spec, d, position.mark, 45, book.budget(spec), position, limits)
+            self.assertEqual((lots, reason), (extra, "OK"))
+            self.assertEqual(f.size_note(limits, lots, reason), "品种保证金")
+            self.assertEqual(limits["递减取整"], 32)
+
+    def test_add_requires_new_profit_spacing_decreasing_and_breakeven(self):
+        budget = self.b.budget(self.s)
+        for d in f.DIRECTIONS:
+            p = self.position(d, 1000)
+            self.assertEqual(f.order_size(self.s, d, 1000 - d, 2, budget, p), (0, "浮盈或间距"))
+            self.assertEqual(f.order_size(self.s, d, 1000 + 3 * d, 2, budget, p), (0, "未保本"))
+            p.trail(1000 + 20 * d, 2)
+            self.assertEqual(f.order_size(self.s, d, 1000 + 18 * d, 2, budget, p), (4, "OK"))
+            p.increase(1, 4, 1000 + 18 * d, 6)
+            self.assertEqual(f.order_size(self.s, d, 1000 + 20 * d, 2, budget, p), (0, "浮盈或间距"))
+            self.assertEqual(f.order_size(self.s, d, 1000 + 21 * d, 2, budget, p), (2, "OK"))
+            p.increase(2, 2, 1000 + 21 * d, 2)
+            self.assertEqual(f.order_size(self.s, d, 1000 + 25 * d, 2, budget, p), (0, "禁止加仓"))
+            p = self.position(d, 1000)
+            p.trail(1000 + 20 * d, 2)
+            p.increase(1, 1, 1000 + 18 * d, 2)
+            self.assertEqual(f.order_size(self.s, d, 1000 + 21 * d, 2, budget, p), (0, "递减取整"))
+            p = self.position(d, 1000)
+            p.stop = 1000 + 4 * d
+            # 原仓盈利扣费 96 元，每加一手至少占用 44 元，第三手不能保本。
+            self.assertEqual(f.order_size(self.s, d, 1000 + 6 * d, 2, budget, p), (2, "OK"))
+
+    def test_existing_excess_blocks_every_product_then_recovers(self):
+        other = f.contract_spec("jd2609", "20260701", 1, 2000)
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            p = self.b.positions[CODE] = self.position(d, 1000, atr=45, qty=50)
+            self.portfolio.revalue()
+            self.assertIsNone(p.target)
+            self.assertTrue(self.b.over_limit)
+            self.assertEqual(self.b.risk_note(), "保证金或风险超限")
+            self.assertEqual(f.order_size(other, d, 1000, 2, self.b.budget(other)), (0, "暂停"))
+            p.trail(1000 - 3 * d, 45)
+            self.portfolio.revalue()
+            self.assertFalse(self.b.over_limit)
+            self.assertEqual(self.b.factor, 1)
+            self.assertEqual(f.order_size(other, d, 1000, 2, self.b.budget(other)), (50, "OK"))
+            for key in ("product_margin", "portfolio_margin", "chain_risk", "portfolio_risk"):
+                with patch.dict(f.CONFIG, {key: 0.001}):
+                    self.portfolio.revalue()
+                    self.assertTrue(self.b.over_limit, key)
+                    self.assertEqual(self.b.budget(other).factor, 0)
+                self.portfolio.revalue()
+                self.assertEqual(self.b.factor, 1)
+
+    def test_daily_drawdown_boundaries_and_no_forced_liquidation(self):
+        b = self.b
+        for equity, factor in ((2_955_001, 1), (2_955_000, 0), (3_000_000, 0)):
+            b.equity = equity
+            b.update_risk()
+            self.assertEqual(b.factor, factor)
+        self.assertTrue(b.paused)
+        self.portfolio.change_day("20260702")
+        self.assertFalse(b.paused)
+        b.peak = 4_000_000
+        for equity, factor in ((3_800_001, 1), (3_800_000, 0.5), (3_800_001, 1), (3_680_001, 0.5)):
+            b.base = b.equity = equity
+            b.update_risk()
+            self.assertEqual(b.factor, factor)
+        p = b.positions[CODE] = self.position(1, 1000)
+        b.cash = b.base = 3_680_000
+        self.portfolio.revalue()
+        self.assertEqual((b.factor, b.halted, b.halt_day), (0, True, "20260702"))
+        self.assertIsNone(p.target)
+        self.assertAlmostEqual(b.max_dd, 0.08)
+        self.assertEqual(b.max_loss, 320_000)
+        b.cash = 4_000_000
+        self.portfolio.change_day("20260703")
+        self.assertEqual((b.factor, b.risk_note()), (0, "净值回撤暂停开加"))
+        self.assertIsNone(p.target)
+        p.trail(p.initial, 2)
+        self.assertEqual(p.reason, "SL")
+
+    def test_same_price_ticks_continue_exits_over_fifty(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            initial = self.b.request(self.s, d, 50, 1000, "B", 0, 2, T)
+            self.sim.submit(initial)
+            self.sim.fill(1, 50, 1000)
+            p = self.b.positions[CODE]
+            p.trail(1000 + 20 * d, 2)
+            add = self.b.request(self.s, d, 33, 1000 + 18 * d, "P", 1, 2, T)
+            self.sim.submit(add)
+            self.sim.fill(2, 33, 1000 + 18 * d)
+            self.assertEqual((p.qty, p.target), (83, None))
+            line = p.stop
+            for i, qty in enumerate((50, 33), 1):
+                self.sim.on_tick(tick(T + timedelta(seconds=i), line))
+                self.assertEqual(self.sim.orders[-1][1]["volume"], qty)
+                self.assertEqual(self.sim.orders[-1][0], "close")
+                self.sim.fill(2 + i, qty, line)
+                self.sim.fill(2 + i, qty, line)
+                self.assertEqual(
+                    self.b.executions[-1]["limit_note"], "单笔上限" if i == 1 else "目标平仓量"
+                )
+            self.assertFalse(self.b.positions or self.b.pending)
+            self.assertEqual(self.b.fills["TS", None, d], 83)
+            self.assertEqual(self.b.fees, 332)
+
+    def test_shfe_exit_rechecks_today_then_yesterday_on_identical_prices(self):
+        code = "au2610"
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick(T, 900, code))
+            spec = self.portfolio.markets[code].spec
+            self.sim.submit(self.b.request(spec, d, 4, 900, "B", 0, 2, T))
+            self.sim.fill(1, 4, 900)
+            self.b.positions[code].exit("TS")
+            active = SimpleNamespace(td_close_available=1, yd_close_available=3)
+            other = SimpleNamespace(td_close_available=0, yd_close_available=0)
+            actual = SimpleNamespace(
+                long=active if d == 1 else other, short=active if d == -1 else other
+            )
+            self.sim.get_position = Mock(side_effect=[None, actual, actual])
+            self.sim.on_tick(tick(T + timedelta(seconds=1), 900, code))
+            self.assertEqual(len(self.sim.orders), 1)
+            self.assertEqual(self.b.stats["持仓待核对"], 1)
+            for i, qty in ((2, 1), (3, 3)):
+                self.sim.on_tick(tick(T + timedelta(seconds=i), 900, code))
+                self.assertEqual(self.sim.orders[-1][1]["volume"], qty)
+                self.sim.fill(i, qty, 900)
+                self.assertIn("今仓可平" if i == 2 else "昨仓可平", self.b.executions[-1]["limit_note"])
+                active.td_close_available = 0
+            self.assertFalse(self.b.positions or self.b.pending)
+
+    def test_new_fill_excess_rf_on_next_identical_quote(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 50, 1000, "B", 0, 45, T))
+            self.sim.fill(1, 50, 1000)
+            position = self.b.positions[CODE]
+            self.assertEqual((position.reason, position.target), ("RF", 0))
+            self.sim.on_tick(tick(T + timedelta(milliseconds=500)))
+            self.assertEqual(self.sim.orders[-1][0], "close")
+            self.sim.fill(2, 50, 1000)
+            self.assertEqual(self.b.factor, 1)
+            self.assertEqual(self.b.fills["RF", None, d], 50)
+
+    def test_hard_exit_preempts_partial_red_without_overclose(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 50, 1000, "B", 0, 2, T))
+            self.sim.fill(1, 50, 1000)
+            p = self.b.positions[CODE]
+            p.trail(1000 + 20 * d, 2)
+            self.sim.submit(self.b.request(self.s, d, 25, 1000 + 18 * d, "P", 1, 2, T))
+            self.sim.fill(2, 25, 1000 + 18 * d)
+            p.target, p.reason = 50, "RED"
+            self.sim.manage(CODE, True)
+            self.sim.fill(3, 10, p.stop)
+            p.exit("TS")
+            self.sim.manage(CODE, True)
+            self.assertEqual(self.sim.cancels, [3])
+            self.assertEqual([r.qty - r.done for r in self.b.pending.values()], [15, 50])
+            self.sim.on_cancel(SimpleNamespace(order_id=3, instrument_id=CODE, cancel_volume=15))
+            self.sim.on_tick(tick(T + timedelta(seconds=1), p.stop))
+            self.assertEqual([r.qty for r in self.b.pending.values()], [50, 15])
+            self.sim.fill(5, 15, p.stop)
+            self.sim.fill(4, 50, p.stop)
+            self.assertFalse(self.b.pending or self.b.positions)
+            self.assertEqual(self.b.fills["TS", None, d], 65)
+
+    def test_full_exit_cancels_add_and_late_fill_is_ex(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 3, 1000, "B", 0, 2, T))
+            self.sim.fill(1, 3, 1000)
+            p = self.b.positions[CODE]
+            p.trail(1000 + 20 * d, 2)
+            self.sim.submit(self.b.request(self.s, d, 1, 1000 + 18 * d, "P", 1, 2, T))
+            self.sim.on_tick(tick(T + timedelta(seconds=1), p.stop, bid_price1=0, ask_price1=0))
+            self.assertEqual(self.sim.cancels, [2])
+            self.assertEqual(len(self.sim.orders), 2)
+            self.sim.on_tick(tick(T + timedelta(seconds=2), p.stop))
+            self.sim.fill(3, 3, p.stop)
+            self.sim.fill(2, 1, 1000 + 18 * d)
+            self.assertEqual(self.b.positions[CODE].reason, "EX")
+            self.sim.on_tick(tick(T + timedelta(seconds=3), p.stop))
+            self.sim.fill(4, 1, p.stop)
+            self.assertFalse(self.b.positions or self.b.pending)
+
+    def test_hour_precedes_signal_and_report_does_not_consume_events(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            price = 1000 + 3 * d
+            self.sim.on_tick(tick(T - timedelta(seconds=1), price=price, volume=100, oi=20001))
+            self.portfolio.main = {"p": CODE}
+            report = self.portfolio.report
+            report.begin_day(self.portfolio)
+            series = self.portfolio.markets[CODE].series
+            for i in range(59):
+                series.history.append(f.Bar(T - (59 - i) * 60 * M, 1000, 1001, 999, 1000, 100, 20000))
+                series.append(f.Bar(T - (59 - i) * M, 1000, 1001, 999, 1000, 1, 20000), "20260701")
+            self.assertIsNone(series.hour)
+            with patch.object(series, "signal", wraps=series.signal) as signal:
+                self.sim.on_tick(tick(T, price=price, volume=200, oi=20002))
+                self.assertEqual(series.hour.time, T)
+                self.assertEqual(series.hour.direction_score, 80 * d)
+                signal.assert_called_once_with(CODE)
+                order = self.sim.by_id[1]
+                self.assertEqual(order.score, series.hour.scores[d])
+                self.assertNotEqual(order.score, abs(series.hour.direction_score))
+                self.sim.fill(1, order.qty, price)
+                levels = dict(series.levels)
+                state = vars(self.b.positions[CODE]).copy()
+                self.sim.finish()
+                data = report.data()
+                html = reporting.report_html(data)
+                self.assertEqual(report.data(), data)
+                self.assertEqual(series.levels, levels)
+                self.assertEqual(vars(self.b.positions[CODE]), state)
+                signal.assert_called_once_with(CODE)
+                self.assertEqual(data["turns"][0]["direction_score"], 80 * d)
+                fill = data["trades"][0]["fills"][0]
+                self.assertEqual((fill["score"], fill["direction_score"]), (order.score, 80 * d))
+                self.assertEqual(
+                    (fill["initial"], fill["trailing"], fill["stop"]),
+                    (state["initial"], False, state["initial"]),
+                )
+                self.assertIn("单笔上限", fill["limit_note"])
+                self.assertEqual(data["riskMinutes"], {"允许评估开加": 1})
+                self.assertIn("au", data["absent"])
+                self.assertNotIn("p", data["absent"])
+                for key in (
+                    "stop_atr",
+                    "trail_atr",
+                    "trail_start_atr",
+                    "product_risk",
+                    "portfolio_risk",
+                    "initial_margin",
+                ):
+                    self.assertEqual(data["settings"][key], f.CONFIG[key])
+                for view in (
+                    "回测总览",
+                    "资金曲线",
+                    "品种对比",
+                    "多空分析",
+                    "信号分析",
+                    "交易明细",
+                    "买卖与转向",
+                    "初始保护",
+                    "移动止损",
+                    "手数限制",
+                ):
+                    self.assertIn(view, html)
+
+    def test_reservation_can_only_shrink_and_invalid_quotes_cancel(self):
+        for d in f.DIRECTIONS:
+            for outcome in ("持平", "缩量", "超价", "过期", "停板", "观望"):
+                self.reset_simulation()
+                self.sim.on_tick(tick())
+                self.portfolio.main = {"p": CODE}
+                market = self.portfolio.markets[CODE]
+                h = f.Trend(T, 1000, 1000, 2, d, d, 20, 0, {d: 80, -d: 20}, {d: "B"}, {}, 80 * d)
+                market.series.hour, market.series.valid = h, True
+                self.portfolio.reserve(f.Signal(80, CODE, d, "B", 2, T))
+                (order,) = self.b.pending.values()
+                self.assertEqual(order.qty, 50)
+                order.qty = 7
+                quote = tick(T + timedelta(seconds=1))
+                if outcome == "缩量":
+                    # 保留 30 万元后，只剩 6500 元可用于本单。
+                    self.b.available = 306_500
+                elif outcome == "超价":
+                    quote = tick(T + timedelta(seconds=1), 1000 + d)
+                elif outcome == "过期":
+                    quote = tick(T + timedelta(seconds=11))
+                elif outcome == "停板":
+                    quote = tick(T + timedelta(seconds=1), lower_limit_price=998)
+                elif outcome == "观望":
+                    market.series.hour = h._replace(kinds={}, direction_score=0)
+                self.sim.on_tick(quote)
+                if outcome in ("持平", "缩量"):
+                    self.assertEqual(self.sim.orders[0][1]["volume"], 7 if outcome == "持平" else 4)
+                    self.assertFalse(self.b.positions)
+                else:
+                    self.assertFalse(self.sim.orders or self.b.pending, outcome)
+
+    def test_roll_blocks_new_month_and_old_month_add_but_keeps_stop(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            new = "p2701"
+            self.sim.on_tick(tick())
+            self.sim.on_tick(tick(code=new))
+            self.portfolio.main = {"p": new}
+            signal = f.Signal(80, new, d, "B", 2, T)
+            for code in (CODE, new):
+                series = self.portfolio.markets[code].series
+                series.hour = f.Trend(
+                    T, 1000, 1000, 2, d, d, 20, 0, {d: 80, -d: 20}, {d: "B"}, {}, 80 * d
+                )
+                series.valid = True
+            old = self.b.request(self.s, d, 6, 1000, "B", 0, 2, T)
+            self.portfolio.reserve(signal)
+            self.assertEqual(len(self.b.pending), 1)
+            self.sim.submit(old)
+            self.sim.fill(1, 6, 1000)
+            p = self.b.positions[CODE]
+            self.portfolio.reserve(signal)
+            self.assertEqual(self.b.stats["冷却或旧仓或在途"], 2)
+            self.assertFalse(self.b.pending)
+            self.sim.on_tick(tick(T + timedelta(seconds=1), 1000 + 20 * d))
+            self.assertTrue(p.trailing)
+            self.b.request(self.s, d, 1, 1000 + 21 * d, "B", 1, 2, T)
+            self.sim.manage(CODE, True)
+            self.assertFalse(self.b.pending)
+            self.sim.on_tick(tick(T + timedelta(seconds=2), p.stop))
+            self.sim.fill(2, 6, p.stop)
+            self.portfolio.reserve(signal)
+            self.assertEqual(self.b.stats["冷却或旧仓或在途"], 3)
+            self.assertFalse(self.b.pending)
+
+    def test_mirror_rc_and_terms_reprice(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 4, 1000, "B", 0, 2, T))
+            self.sim.fill(1, 4, 1000)
+            pos = self.b.positions[CODE]
+            with patch.dict(f.TERMS, {("20260702", CODE): (0.25, 0.30, 8, "20260702", 2)}):
+                self.sim.on_tick(tick(T.replace(hour=21), day="20260702"))
+            self.assertEqual((pos.reason, pos.target, pos.initial), ("RC", 0, 1000 - 4 * d))
+            self.assertEqual(self.b.margin, 10_000 if d == 1 else 12_000)
+            self.assertEqual(self.sim.orders[-1][1]["volume"], 2)
+            self.sim.fill(2, 2, 1000)
+            self.assertEqual(self.b.fees, 16)
+            self.assertEqual(pos.qty, 2)
+
+    def test_missing_quote_protection_and_neutral_do_not_force_reversal(self):
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            self.sim.on_tick(tick())
+            self.sim.submit(self.b.request(self.s, d, 4, 1000, "B", 0, 2, T))
+            self.sim.fill(1, 4, 1000)
+            pos = self.b.positions[CODE]
+            series = self.portfolio.markets[CODE].series
+            series.hour = f.Trend(T, 1000, 1000, 4, 0, 0, 20, 0, {1: 25, -1: 25}, {}, {}, 0)
+            series.valid = False
+            self.sim.on_tick(tick(T + 3 * M, 1000 + 12 * d))
+            self.assertEqual(pos.stop, 1000 + 2 * d)
+            self.assertIsNone(pos.target)
+            series.hour = None
+            self.sim.on_tick(tick(T + 4 * M, 1000 + 13 * d))
+            self.assertEqual(pos.stop, 1000 + 3 * d)
+            self.sim.on_tick(tick(T + 4 * M + timedelta(seconds=1), pos.stop))
+            self.assertEqual((pos.target, pos.reason), (0, "TS"))
+            self.assertEqual(self.sim.orders[-1][0], "close")
+
+    def test_same_timestamp_at_session_end_is_one_report_hour(self):
+        report = self.portfolio.report
+        report.leaders = {CODE}
+        h = f.Trend(T, 1000, 1000, 2, 1, 1, 20, 0, {1: 80, -1: 20}, {1: "B"}, {}, 80)
+        bar = f.Bar(T, 1000, 1001, 999, 1000, 100, 20000)
+        for _ in range(3):
+            report.record_hour("20260701", CODE, bar, h)
+        self.assertEqual((len(report.hours), len(report.turns)), (1, 1))
+
+
+class MonitorTests(unittest.TestCase):
+    """用固定北京时间和只读接口重放客户端事件。没有真实账号，也不启动后台线程。"""
+
+    def setUp(self):
+        self.now = T
+        self.messages = []
+        self.strategy = f.V2()
+        self.strategy.output = self.messages.append
+        self.strategy.params_map = f.Params(exchange="DCE", instrument_id=CODE, investor_id="")
+        self.strategy.get_investor_data = lambda index: SimpleNamespace(investor_id="12345678")
+        self.funds = SimpleNamespace(
+            investor="12345678",
+            account="A",
+            available=80000,
+            dynamic_rights=100000,
+            pre_balance=99000,
+            margin=20000,
+            frozen_margin=0,
+            position_profit=1000,
+        )
+        self.strategy.get_account_fund_data = lambda investor: self.funds
+        self.long = SimpleNamespace(position=3, close_available=2, open_avg_price=1000)
+        self.short = SimpleNamespace(position=1, close_available=1, open_avg_price=1050)
+        self.strategy.get_all_position = lambda simple: {
+            "12345678": {CODE: {"1": SimpleNamespace(long=self.long, short=self.short)}}
+        }
+        self.strategy.send_order = self.strategy.auto_close_position = self.strategy.cancel_order = (
+            self.fail
+        )
+        timer = SimpleNamespace(start=lambda: None, stop=lambda: None, add_job=lambda **kwargs: None)
+        utils = SimpleNamespace(
+            Scheduler=lambda: timer,
+            KLineGenerator=lambda **kw: SimpleNamespace(
+                push_history_data=lambda: None, tick_to_kline=lambda data: None
+            ),
+        )
+        for change in [
+            patch.object(f, "beijing_now", lambda: self.now),
+            patch.dict(sys.modules, {"pythongo.utils": utils}),
+        ]:
+            change.start()
+            self.addCleanup(change.stop)
+        self.strategy.on_start()
+        self.monitor = self.strategy.monitor
+
+    def restart_with_history(self, query, days=25):
+        self.strategy.on_stop()
+        self.messages.clear()
+        center = SimpleNamespace(get_kline_data_by_day=query)
+        modules = {
+            "pythongo.core": SimpleNamespace(MarketCenter=lambda: center),
+            "pythongo.classdef": SimpleNamespace(KLineData=lambda row: SimpleNamespace(**row)),
+        }
+        with patch.dict(sys.modules, modules), patch.dict(f.CONFIG, monitor_history_days=days):
+            self.strategy.on_start()
+        return self.strategy.monitor.observations[CODE]
+
+    @staticmethod
+    def minute_row(stamp):
+        return {
+            "datetime": stamp,
+            "open": 1000,
+            "high": 1001,
+            "low": 999,
+            "close": 1000,
+            "volume": 100,
+            "open_interest": 10000,
+        }
+
+    def test_client_never_trades_or_adopts_positions(self):
+        self.assertFalse(self.strategy.trading)
+        with self.assertRaises(RuntimeError):
+            self.strategy.cancel_request(None)
+        with self.assertRaises(RuntimeError):
+            self.strategy.submit(None)
+        self.assertIsNone(self.strategy.portfolio.report)
+        self.assertIn("V2管理0笔", " ".join(self.messages))
+        self.assertNotIn("12345678", " ".join(self.messages))
+        self.assertIn("多3手 投保1 可平2手", " ".join(self.messages))
+        self.assertIn("空1手 投保1 可平1手", " ".join(self.messages))
+        self.strategy.on_tick(tick(T, price=1020))
+        self.strategy.on_trade(SimpleNamespace())
+        self.assertIn("浮盈比例+2.00%", " ".join(self.messages))
+        self.assertFalse(self.strategy.portfolio.book.positions)
+        self.assertFalse(self.strategy.portfolio.book.pending)
+        self.strategy.on_stop()
+        self.assertTrue(self.monitor.stopped)
+        self.strategy.on_start()
+        self.assertIsNot(self.strategy.monitor, self.monitor)
+
+    def test_client_volume_leader_fixed_for_minute_and_reset_at_night(self):
+        self.strategy.params_map.exchange = "DCE;DCE"
+        self.strategy.params_map.instrument_id = CODE + ";p2701"
+        self.restart_with_history(None, days=0)
+        monitor = self.strategy.monitor
+        monitor.on_tick(tick(T - M, volume=10000, oi=90000))
+        monitor.on_tick(tick(T - M, code="p2701", volume=11000))
+        monitor.on_bar("p2701", SimpleNamespace(**self.minute_row(T)))
+        monitor.on_tick(tick(T, volume=12000))
+        monitor.on_bar(CODE, SimpleNamespace(**self.minute_row(T)))
+        self.now += M
+        for code in ("p2701", CODE):
+            monitor.on_bar(code, SimpleNamespace(**self.minute_row(self.now)))
+        self.now = T.replace(hour=21, minute=1)
+        monitor.on_tick(tick(self.now - M, code="p2701", day="20260702", volume=10))
+        monitor.on_tick(tick(T, volume=99999))
+        monitor.on_bar("p2701", SimpleNamespace(**self.minute_row(self.now)))
+        notes = [line.split()[2] for line in self.messages if line.startswith("[观察池]")]
+        self.assertEqual(notes, ["p2701", CODE, "p2701"])
+
+    def test_four_product_monitor_and_removed_product(self):
+        self.strategy.on_stop()
+        params = self.strategy.params_map
+        params.exchange = "SHFE;SHFE;DCE;DCE"
+        params.instrument_id = "au2704;ru2705;jd2705;p2705"
+        with patch.dict(f.CONFIG, monitor_history_days=0):
+            self.strategy.on_start()
+        self.assertEqual(list(self.strategy.monitor.observations), params.instrument_id.split(";"))
+        self.assertFalse(self.strategy.trading)
+        self.strategy.on_stop()
+        params.exchange, params.instrument_id = "DCE", "m2705"
+        with self.assertRaises(ValueError):
+            self.strategy.on_start()
+
+    def test_invalid_parameters(self):
+        self.strategy.on_stop()
+        self.strategy.params_map.instrument_id = "pMain"
+        with self.assertRaises(ValueError):
+            self.strategy.on_start()
+        with patch.dict(f.CONFIG, holdings_throttle_min=0), self.assertRaises(ValueError):
+            f.V2().on_start()
+        for limit in (-1, 101):
+            with patch.dict(f.CONFIG, min_score=limit), self.assertRaises(ValueError):
+                f.V2().on_start()

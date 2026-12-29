@@ -1,77 +1,64 @@
-# V1 · 无限易商品期货双向波段
+# V2 · 无限易商品期货双向波段
 
-V1 采用三个 UTF-8 文件，PythonGO 与 PythonLAB 共用同一份策略和参数。首次部署见 [Windows 安装与加载步骤](docs/V1-setup.md)。
+当前版本在 [strategies/20261229_v2/](strategies/20261229_v2/)。黄金、天然橡胶、鸡蛋、棕榈油共用 **300 万元模拟本金**，共 14 个实际月份。PythonLAB 做历史模拟，PythonGO 只读观察，不接管手工仓，不发单、撤单或自动止损。
 
-只看交易规则，先读 [V1 策略说明（基金经理版）](docs/V1-strategy-guide.md)：用一页说清多空判断、开平仓、退出原因和调参方向。开发时想从源码理解程序如何运行，再看 [V1 开发者参考](docs/V1-code-guide.md)，从两个入口跟踪一笔行情怎样变成观察提示或模拟成交。
+- [策略说明](strategies/20261229_v2/docs/strategy_guide_v2.md)先用一页说明怎么交易，再用多空算例解释手数、保护和暂停。
+- [开发与部署说明](strategies/20261229_v2/docs/code_guide_v2.md)介绍 Windows 安装、模块调用、缓存补缺、事件顺序、日志、复盘和排错。
+- [研究背景与验收结果](strategies/20261229_v2/docs/background_v2.md)列出同口径对照、逐笔核对、数据缺口和证据边界。
 
-| 仓库文件 | Windows 部署位置 | 用途 |
-| --- | --- | --- |
-| [configs_v1.py](strategies/futures/20261221_v1/configs_v1.py) | `pyStrategy/configs_v1.py` | 共用品种、日期、信号和预算 |
-| [strategies_v1.py](strategies/futures/20261221_v1/strategies_v1.py) | `pyStrategy/self_strategy/V1.py` | 共享策略类、指标、模拟账本和只读观察 |
-| [reports_v1.py](strategies/futures/20261221_v1/reports_v1.py) | `pyStrategy/reports_v1.py` | 仅 PythonLAB 需要，负责启动回测、采集复盘数据和绘图 |
+## 当前规则
 
-客户端不接管账户，不会自动止损。回测只用模拟账本，不读当前交易账户。默认初始权益 1,000,000 元，评估 2026-06-22 至 2026-12-21 共六个月。PythonLAB 回测结束后自动生成离线交互报告。
+用上一交易日快照选主力。已收小时线方向分严格高于 +75 看多，低于 −75 看空，含边界观望。开加仓还需一分钟回调恢复或突破，同分钟按单侧分排序，先预占再用新报价复核。首笔实成即有 2 ATR 保护。顺向达到 2 倍首笔 ATR 后，以最近有效已收小时 ATR 的 2.5 倍跟踪，只收紧。
 
-## 在 Windows 上运行
+首仓、单品种合计、组合的保证金上限分别为当前权益的 20%、30%、60%，现金至少留 10%。品种、产业链、组合止损风险预算分别为 1.5%、2%、4%。存量超限暂停全组合新增风险。日亏 1.5% 当天暂停，回撤 5% 时新增风险预算减半，8% 时本轮停止新增。已有仓位仍按退出规则管理。
 
-1. 按[官方指南](https://infinitrader.quantdo.com.cn/pythongo_v2/python_install)安装新版无限易、匹配位数的 Python 3.12 或以上版本和配套依赖。打开无限易的「量化 → PythonGO → 策略管理 → 文件夹」，从 `self_strategy` 返回上一级目录 `pyStrategy`，用 VS Code 打开这个目录。
-2. 使用 [QuantFair 模拟账户](https://quantfair.quantdo.com.cn/)在[个人中心](https://quantfair.quantdo.com.cn/user/dashboard)申请 AccessKey、AccessSecret，并在[积分兑换](https://quantfair.quantdo.com.cn/user/dashboard#points-redemption)开通回测数据。请在本机使用密钥，勿提交到 Git。
-3. 按上表放置三个文件，保留无限易自带的 `pythongo` 目录。仅用 PythonGO 时只需前两个文件，在策略管理中加载 V1。回测无需创建客户端实例。
-4. 在 VS Code 中选择已安装依赖的解释器，打开终端执行下面的命令。依次输入两项密钥，输入时终端不显示字符。也可预先设置进程环境变量 `QUANTFAIR_ACCESS_KEY` 和 `QUANTFAIR_ACCESS_SECRET`。
+[配置](strategies/20261229_v2/configs_v2.py)从 2026-05-18 预热，评估交易日为 2026-06-22 至 2026-12-21，2026-11-22 起单列末段，跨段持仓和资金延续。改区间须一起核对候选月份、预热、合约规格和逐日条款。
 
-```powershell
-python reports_v1.py
-```
+## 在仓库离线验证
 
-5. 先看 `[V1缓存目录]`、`[V1缓存]` 和 `[V1查询]`。本地已有的非空 Tick CSV 直接复用，只有缺文件的日期段才查询 Tick 清单。详见[缓存和下载日志](docs/V1-code-guide.md#pythonlab-怎样复用-tick-文件)。
-6. 看到 `[V1逐日回放]` 后，程序每次只加载一个自然日的候选合约行情，跨日连续保留账户和指标。详见[逐日回放](docs/V1-code-guide.md#为什么按自然日加载按交易日结算)。核对控制台的 `[V1启动]`、`[V1交易日]`、`[首仓测算]`。结束后查看 `[V1统计]`、`[V1分组]`、`[V1分段]` 和 `[V1汇总]`。无交易时先排查选月、预热、停板、价差和一手预算。**不要把缺数据时的零成交当成有效回测。**
-7. 默认浏览器会打开 `[V1报告]` 后的文件。每次回测独立保存到 `pyStrategy/backtest_reports/`，文件名含版本和时间。报告可离线查看，直接复制 HTML 即可分享。报告包含模拟成交和参数，请自行决定分享范围。只读客户端不生成报告。
-
-[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)要求入口与 `pythongo` 同级，使用实际月份的 Tick。默认按下表配置 24 个实际月份，回测在符合交割和流动性要求的月份中，每品种只选上一交易日累计成交量最大的合约。其他月份仍需读取行情，用于比较成交量、独立预热和管理旧仓。按[数据额度说明](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)，请在启动前核对 QuantFair 剩余额度。含预热按 24 个合约、约 156 个工作日粗估约 3,750 合约日，实际取决于交易日、挂牌时间及已缓存数据。
-
-| 品种 | 交易所 | 回测候选月份 | 夜盘结束 | 每手每跳（元） |
-| --- | --- | --- | --- | --- |
-| 黄金 au | SHFE | 2608、2610、2612、2702、2704 | 次日 02:30 | 20 |
-| 天然橡胶 ru | SHFE | 2609、2701、2705 | 23:00 | 50 |
-| 铜 cu | SHFE | 2608 至 2702 逐月 | 次日 01:00 | 50 |
-| 铁矿石 i | DCE | 2609、2701、2705 | 23:00 | 50 |
-| 豆粕 m | DCE | 2609、2701、2705 | 23:00 | 10 |
-| 鸡蛋 jd | DCE | 2609、2701、2705 | 无夜盘 | 10 |
-
-合约规格和交易时段参考[东亚期货品种基础](https://www.eafutures.com/pzjc)。候选月份是研究配置，不能保证每月都有可用数据。初始资金 100 万元，首仓保证金上限 5 万元，单品种风险预算 3,000 元。保证金率统一假设 15%，黄金、铜可能因一手超预算而无成交。检查「首仓测算」和报告「品种对比」中的容量分布。PythonGO 读取所选账户的实际资金，配置不会改变账户余额。
-
-## 回测参数与复盘
-
-默认按（多头分 − 空头分）× 100 ÷ 75 计算小时方向分。高于 +75 看多，低于 −75 看空，含边界观望。开仓、加仓仍需分钟确认，同分钟按单侧分排序。减仓、平仓按独立规则执行。升级本次 V1 时请一并替换配置、策略和报告，重载客户端。
-
-「回测总览」展示主力有效小时线的观望占比。「买卖与转向」可按实际合约和交易月查看观望占比、买卖、方向分和两侧评分。报告的「资金曲线」可拖动日期联查权益、收益、当日盈亏与回撤。「品种对比」和「多空分析」按组合本金拆分贡献，并提供同一品种的换月行情基准。「信号分析」可筛选品种和方向，「交易明细」点击合约即可查看每笔成交。详见[复盘口径](docs/V1-backtest.md#离线交互报告)。
-
-如需关闭报告自动打开，可在 PowerShell 中设置 `$env:V1_OPEN_REPORT = '0'`，仍会保存 HTML。恢复默认使用 `Remove-Item Env:V1_OPEN_REPORT`。
-
-| 设置 | 默认行为 |
-| --- | --- |
-| `REPLAY_FROM` | 2026-05-18 开始送入数据，交易开始前只预热。平台整体统计可能包含这段空仓期 |
-| `START`、`END` | 按 Tick 的交易日过滤，含 2026-06-22，不含 2026-12-22。改区间时同步修改预热日期、样本分界和候选月份 |
-| `OUT_OF_SAMPLE` | 2026-11-22 起单列末月表现，保留跨段持仓，不重新分配本金 |
-| `CONFIG` | 15% 保证金、双边每手 4 元手续费、每边 1 跳风险预留，均为研究假设 |
-| `TERMS` | 可按交易日和实际合约覆盖多空保证金、手续费、退出日与单笔上限，示例见代码注释 |
-
-每次回测直接使用 `configs_v1.py` 中的参数。修改 `CONFIG` 并保存后，重新运行 `python reports_v1.py`。启动时核对 `[V1参数]`，报告底部也列出本次方向分门槛、保证金率和加仓次数等设置。
-
-`CONFIG["log_detail"]` 开启后会输出方向分、多空分数、斜率、ATR、ADX 与 ER。`holdings_throttle_min` 控制客户端持仓输出间隔，默认 5 分钟。
-
-查看本次净损益、最大回撤和实际加仓次数。没有发生加仓的样本无法检验加仓效果。详见[计算口径和接入边界](docs/V1-backtest.md)。
-
-## 开发与验证
-
-旧版 [F1.py](strategies/futures/F1.py) 保留供对照。只改策略时，替换 `self_strategy/V1.py` 一处即可。PythonGO 暂停后重载，PythonLAB 下次启动读取同一文件。只改报告时无需重载客户端。
-
-- [设计交接稿](docs/20261221-F1-commodity-futures.md)记录早期方案，当前规则以 V1 策略说明为准。[接口索引](docs/pythongo-v2.md)记录与本策略有关的手册章节。
-- [QMT 参考版](archive/qmt/)用于核对变更，不参与 V1 的导入、运行及测试。
-- 用 VS Code 打开仓库，选择 Python 3.12。下列本地测试仅用标准库和模拟的 PythonGO 回调，无需账户或真实数据。
+使用 Python 3.12，在仓库根目录执行。合成测试只用标准库，无需账户、行情或 SDK。
 
 ```bash
 python -m unittest discover -s tests -v
+ruff check strategies tests
+ruff format --check strategies tests
 ```
 
-Git 远端为 `git@github.com:luoxinran28/infinitrader-futures.git`。策略版本遵循 V1、V1.1、V1.2、V2、V3，详见 [AGENTS.md](AGENTS.md)。
+安装 Ruff 后再运行后两条。历史对照另用 [tests/replay_v2.py](tests/replay_v2.py)，只读本地 `ticks/`，不登录、不补下载。默认检查四品种。若某个候选合约全程没有文件，或某个品种在评估期没有有效行情，脚本会报出代码并停止。可用 `--ticks` 指定另一个 Tick 根目录。
+
+```bash
+python tests/replay_v2.py --save
+```
+
+**当前本地缺少 p2609、p2701、p2705。** 仅复核黄金、橡胶和鸡蛋时显式执行下列命令。每组三品种共用同一本金，常规和盘口限量加一跳分别计算。结果只代表三品种，不推算棕榈油贡献。
+
+```bash
+python tests/replay_v2.py --three --workers 3 --save
+```
+
+`--workers` 默认 1，内存充足可用 3。`--save` 在 `backtest_reports/validation_v2_*/` 生成六份核对明细及 `v2_normal.html`、`v2_stress.html`。不提交行情缓存、密钥、账户快照或本地报告。
+
+## Windows 部署
+
+按[环境安装指南](https://infinitrader.quantdo.com.cn/pythongo_v2/python_install)准备与客户端位数匹配的 Python 3.12 和配套依赖。在无限易「量化 → PythonGO → 策略管理 → 文件夹」打开 `self_strategy`，上一级即 `pyStrategy`。保留自带 `pythongo`，按下表复制 UTF-8 源文件。
+
+| 仓库文件 | 部署位置 | 用途 |
+| --- | --- | --- |
+| [configs_v2.py](strategies/20261229_v2/configs_v2.py) | `pyStrategy/configs_v2.py` | 共用品种、区间、费用和预算 |
+| [strategies_v2.py](strategies/20261229_v2/strategies_v2.py) | `pyStrategy/self_strategy/V2.py` | 同名策略类 V2，两个入口共用 |
+| [fetch_data_v2.py](strategies/20261229_v2/fetch_data_v2.py) | `pyStrategy/fetch_data_v2.py` | PythonLAB 缓存、补缺和逐日回放 |
+| [reports_v2.py](strategies/20261229_v2/reports_v2.py) | `pyStrategy/reports_v2.py` | PythonLAB 启动、统计及离线 HTML |
+
+**PythonGO 只读观察**只需前两份文件。加载 V2，使用仍在交易的实际月份，核对 `[V2只读]`。无需运行报告脚本。
+
+**PythonLAB 历史模拟**使用四份文件。确认 [QuantFair](https://quantfair.quantdo.com.cn/user/dashboard) 密钥、数据权限和额度后，在 `pyStrategy` 运行下列命令。它会使用平台服务登录、查合约信息及补行情缺口，纯离线验收请用上面的本地脚本。
+
+```powershell
+python reports_v2.py
+```
+
+密钥通过进程环境变量 `QUANTFAIR_ACCESS_KEY`、`QUANTFAIR_ACCESS_SECRET` 或终端隐藏输入提供。查看 `[V2参数]`、`[V2缓存]`、`[V2逐日回放]`、`[V2警告]` 和 `[V2汇总]`。报告保存在 `pyStrategy/backtest_reports/`。设置 `$env:V2_OPEN_REPORT = '0'` 可关闭自动打开。
+
+## 版本与参考
+
+[V1 源码与当时文档](strategies/20261221_v1/)、[旧 F1.py](strategies/20261221_v1/F1.py) 和 [QMT 对照](archive/qmt/) 均保留原样。历史资料中的安装路径和参数仅供追溯。另见 [PythonGO v2 接口索引](strategies/20261221_v1/docs/pythongo-v2.md)和[仓库维护约定](AGENTS.md)。

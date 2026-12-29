@@ -49,7 +49,7 @@ base = SimpleNamespace(
     BaseStrategy=StrategyStub,
     Field=lambda default, title: default,
 )
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "futures" / "20261221_v1"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "strategies" / "20261221_v1"))
 reporting = importlib.import_module("reports_v1")
 with patch.dict(sys.modules, {"pythongo": SimpleNamespace(), "pythongo.base": base}):
     f = importlib.import_module("strategies_v1")
