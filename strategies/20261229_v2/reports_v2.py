@@ -38,8 +38,9 @@ class BacktestReport:
         self.activity = []
         self.stats = {}
         self.max_dd = 0
+        self.max_dd_day = None
         self.max_loss = 0
-        self.halt_day = None
+        self.max_loss_day = None
         self.risk_minutes = {}
         self.last_hour = {}
         self.received = set()
@@ -128,8 +129,11 @@ class BacktestReport:
         )
         self.fills.extend(dict(event, day=day) for event in book.executions)
         # 平台可能继续送入 END 当日的行情，统计冻结在最后一个有效交易日。
-        self.max_dd, self.fees = book.max_dd, book.fees
-        self.max_loss, self.halt_day = book.max_loss, book.halt_day
+        if book.max_dd > self.max_dd:
+            self.max_dd, self.max_dd_day = book.max_dd, day
+        if book.max_loss > self.max_loss:
+            self.max_loss, self.max_loss_day = book.max_loss, day
+        self.fees = book.fees
         self.risk_minutes = dict(book.risk_minutes)
         self.groups = [
             dict(product=p, side=d, kind=REASONS[k], layer=layer, **vars(row))
@@ -215,8 +219,9 @@ class BacktestReport:
             "split": OUT_OF_SAMPLE.replace("-", ""),
             "fees": self.fees,
             "maxDD": self.max_dd,
+            "maxDDDay": self.max_dd_day,
             "maxLoss": self.max_loss,
-            "haltDay": self.halt_day,
+            "maxLossDay": self.max_loss_day,
             "riskMinutes": self.risk_minutes,
             "annual": annual,
             "sharpe": mean(returns) * 252**0.5 / sigma if sigma else None,
@@ -237,8 +242,6 @@ class BacktestReport:
                     "chain_risk",
                     "portfolio_risk",
                     "daily_loss",
-                    "halve_dd",
-                    "stop_dd",
                     "add_atr",
                     "stop_atr",
                     "trail_start_atr",
@@ -370,11 +373,11 @@ $("warnings").innerHTML = D.warnings.map((w) => `<div class="note">${esc(w)}</di
 const settings = D.settings;
 $("method").innerHTML =
   `评估区间 [${esc(D.start)}, ${esc(D.end)})　·　按交易日归属夜盘，阴影标记 ${date(D.split)} 起的末段。分段复盘沿用同一账户与持仓。<br>
-年化按 252 个交易日复利折算，夏普采用日收益率样本标准差、无风险利率为零。日终回撤从含初始资金的最高权益计算。<br>
+年化按 252 个交易日复利折算，夏普采用日收益率样本标准差、无风险利率为零。日终回撤以历史日终权益高点为准，盘中回撤以历次估值高点为准，两者均含初始资金。<br>
 ${settings ? `本次参数　方向分门槛 ±${settings.min_score}　·　保证金率 ${pct(settings.margin)}　·　双边费 ${settings.fee} 元/手　·　每边预留 ${settings.slip_ticks} 跳　·　单笔最多 ${settings.max_lots} 手<br>
 保证金占权益上限　首仓 ${pct(settings.initial_margin)}　·　单品种累计 ${pct(settings.product_margin)}　·　组合 ${pct(settings.portfolio_margin)}　·　至少留存现金 ${pct(settings.cash_reserve)}<br>
 止损风险占权益上限　单品种 ${pct(settings.product_risk)}　·　产业链 ${pct(settings.chain_risk)}　·　组合 ${pct(settings.portfolio_risk)}<br>
-账户控制　日亏暂停 ${pct(settings.daily_loss)}　·　回撤减半 ${pct(settings.halve_dd)}　·　回撤停止 ${pct(settings.stop_dd)}<br>
+账户控制　日亏达到 ${pct(settings.daily_loss)} 当天暂停开加仓　·　保证金或止损风险超限时暂停开加仓　·　权益回撤仅供复盘<br>
 持仓保护　初始 ${settings.stop_atr} ATR　·　启动 ${settings.trail_start_atr} 倍首笔 ATR　·　跟踪 ${settings.trail_atr} 倍最新有效小时 ATR　·　加仓间距 ${settings.add_atr} ATR　·　最多加仓 ${settings.max_adds} 次` : "历史日志复盘，参数以原始回测为准。"}`;
 function panel(title, body, note = "") {
   return `<section><h2>${title}</h2>${body}${note ? `<p class="muted">${note}</p>` : ""}</section>`;
@@ -494,7 +497,7 @@ function select(i) {
   if ($("detail")) {
     const d = days[i];
     $("detail").textContent =
-      `${date(d.day)}　权益 ${num(d.equity)}　当日 ${signed(d.pnl)}　保证金 ${num(d.margin)}　持仓 ${d.holdings.map((p) =>
+      `${date(d.day)}　权益 ${num(d.equity)}　当日 ${signed(d.pnl)}　日终回撤 ${pct(d.drawdown)}　保证金 ${num(d.margin)}　持仓 ${d.holdings.map((p) =>
         p.code + p.side + p.qty + "手" + (p.floating == null ? "" : " 浮盈亏 " + signed(p.floating)) +
         (p.stop == null ? "" : `（初始 ${p.initial}，移动${p.trailing ? "已启动" : "未启动"}，保护价 ${p.stop}）`)
       ).join("、") || "无"}　待处理委托 ${d.pending.length} 笔`;
@@ -517,7 +520,7 @@ function overview() {
   const metricsTop = metrics([
     ["累计收益率", pct(profit / capital, 3), signed(profit) + " 元", profit],
     ["期末权益", num(last.equity), "初始 " + num(capital, 0)],
-    ["盘中最大回撤", pct(D.maxDD), "日终 " + pct(-Math.min(...days.map((d) => d.drawdown)))],
+    ["盘中最大回撤", pct(D.maxDD), "日终最大回撤 " + pct(-Math.min(...days.map((d) => d.drawdown)))],
     ["年化收益率", pct(D.annual), "夏普 " + num(D.sharpe)],
     ["完整交易胜率", rate(closed), `盈利 ${wins.length} / ${closed.length} 轮`],
     ["平均盈亏比", num(ratio), "手续费 " + num(D.fees)],
@@ -545,7 +548,9 @@ function overview() {
   );
   const limit = Math.max(...parts.map((a) => Math.abs(a[1])));
   const minutes = D.riskMinutes || {}, count = sum(Object.values(minutes));
-  const risk = ["允许评估开加", "新增风险减半", "保证金或风险超限", "当日亏损暂停开加", "净值回撤暂停开加"];
+  const risk = ["允许评估开加", "保证金或风险超限", "当日亏损暂停开加"];
+  const ddDay = D.maxDDDay ? `盘中最大回撤出现在 ${date(D.maxDDDay)} 交易日。` : "";
+  const lossDay = D.maxLossDay ? `（${date(D.maxLossDay)} 交易日）` : "";
   return (
     metricsTop + `<p class="muted">${directionSummary(D.hours)}</p>` +
     `<section>${plot("组合累计净盈亏 · 元", [series("累计净盈亏", (d) => d.equity - capital)], signed, "area", 255)}${slider()}<p class="muted" id="detail"></p></section>` +
@@ -567,7 +572,7 @@ function overview() {
     (count ? panel(
       "组合风控 · " + num(count, 0) + " 次分钟复核",
       table(["状态", "分钟数", "占比"], risk.map((k) => [k, num(minutes[k] || 0, 0), pct((minutes[k] || 0) / count)])),
-      `盘中最大回吐 ${num(D.maxLoss)} 元。${D.haltDay ? "回撤停止首次触发于交易日 " + date(D.haltDay) : "本轮未触发回撤停止"}。每分钟按回撤停止、日亏暂停、保证金或风险超限、减半、正常的顺序只记一项。`,
+      `${ddDay}盘中最大回吐 ${num(D.maxLoss)} 元${lossDay}。每分钟按日亏暂停、保证金或风险超限、允许评估的顺序只记一项。`,
     ) : "")
   );
 }
@@ -755,6 +760,7 @@ function trades() {
       first.score ?? "—",
       stamp(first),
       first.price,
+      pct(first.dd_before),
       open ? "未平 " + end.left + " 手" : stamp(end),
       open ? "—" : end.price,
       open ? "—" : Math.floor(minutes / 60) + "时" + (minutes % 60) + "分",
@@ -773,6 +779,7 @@ function trades() {
           "首仓排序分",
           "首次成交",
           "首价",
+          "首仓前回撤",
           "最后平仓",
           "末价",
           "持仓时长",
@@ -782,7 +789,7 @@ function trades() {
         ],
         rows,
       ),
-    "点击合约查看分批成交明细。时间为回放北京时间，持仓时长含休市。交易从首次建仓到余仓归零，期末未平轮次单列。",
+    "点击合约查看分批成交明细。首仓前回撤取该轮首笔成交前最近一次组合估值相对盘中权益高点的降幅。时间为回放北京时间，持仓时长含休市。交易从首次建仓到余仓归零，期末未平轮次单列。",
   );
 }
 function showFills(i) {
@@ -792,7 +799,7 @@ function showFills(i) {
   $("fills").innerHTML =
     `<h2>${esc(t.code)} · ${esc(t.side)}　成交明细</h2>` + protection +
     table(
-      ["编号", "时间 / 交易日", "操作", "原因", "手数", "成交价", "费用", "余仓", "移动止损", "保护价", "有利极值", "方向分", "排序分", "委托 ATR", "手数限制"],
+      ["编号", "时间 / 交易日", "操作", "原因", "手数", "成交价", "成交前回撤", "费用", "余仓", "移动止损", "保护价", "有利极值", "方向分", "排序分", "委托 ATR", "手数限制"],
       t.fills.map((e) => [
         esc(e.ref),
         esc(e.time.slice(5)) + "<br><small>" + date(e.day) + "</small>",
@@ -800,6 +807,7 @@ function showFills(i) {
         esc(e.reason),
         e.qty,
         e.price,
+        pct(e.dd_before),
         num(e.fee),
         e.left,
         e.trailing == null ? "—" : e.trailing ? "已启动" : "未启动",
@@ -1111,8 +1119,7 @@ def run_backtest(module):
     )
     print(
         f"[止损预算] 单品种{CONFIG['product_risk']:.2%} 产业链{CONFIG['chain_risk']:.2%} "
-        f"组合{CONFIG['portfolio_risk']:.2%} | 日亏暂停{CONFIG['daily_loss']:.2%} "
-        f"回撤减半{CONFIG['halve_dd']:.2%} 回撤停止{CONFIG['stop_dd']:.2%}"
+        f"组合{CONFIG['portfolio_risk']:.2%} | 日亏暂停{CONFIG['daily_loss']:.2%} | 权益回撤仅供复盘"
     )
     access_key = os.getenv("QUANTFAIR_ACCESS_KEY") or getpass("QuantFair AccessKey: ")
     secret = os.getenv("QUANTFAIR_ACCESS_SECRET") or getpass("QuantFair AccessSecret: ")

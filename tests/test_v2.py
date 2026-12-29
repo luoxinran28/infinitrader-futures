@@ -438,6 +438,9 @@ class ReplayTests(unittest.TestCase):
             for row in rows:
                 self.assertEqual(list(row["分品种"]), products)
                 self.assertEqual((row["交易日"], row["复核分钟"]), (1, 1))
+                self.assertIsNone(row["最大回撤交易日"])
+                self.assertIsNone(row["最大回吐交易日"])
+                self.assertNotIn("首次停止新增交易日", row)
             self.assertIn("无有效首仓测算", result.stdout)
 
     def test_synthetic_four_products_open_and_close_with_both_matchers(self):
@@ -524,6 +527,7 @@ class StrategyTests(unittest.TestCase):
             ("DCE", "oilseed", "2300", 10, 1),
         )
         self.assertEqual(self.b.cash, 3_000_000)
+        self.assertTrue({"halve_dd", "stop_dd"}.isdisjoint(f.CONFIG))
         for key, value in {
             "initial_margin": 0.20,
             "product_margin": 0.30,
@@ -533,8 +537,6 @@ class StrategyTests(unittest.TestCase):
             "chain_risk": 0.02,
             "portfolio_risk": 0.04,
             "daily_loss": 0.015,
-            "halve_dd": 0.05,
-            "stop_dd": 0.08,
             "stop_atr": 2,
             "trail_start_atr": 2,
             "trail_atr": 2.5,
@@ -1184,6 +1186,27 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(row["holdings"][0]["floating"], 50)
             self.assertEqual(data["trades"][0]["fills"][0]["day"], row["day"])
             self.assertAlmostEqual(data["maxDD"], 2 / 3_000_000)
+            self.assertEqual(data["maxDDDay"], "20260702")
+            self.assertEqual(data["maxLossDay"], "20260702")
+            self.assertEqual(row["drawdown"], 0)
+
+    def test_report_peak_drawdown_and_largest_amount_can_fall_on_different_days(self):
+        # 第一天回撤 10%，第二天只回撤 8%，但回吐的金额更大。第三天持平不改日期。
+        for day, values in (
+            ("20260701", (2_700_000, 3_000_000)),
+            ("20260702", (5_000_000, 4_600_000)),
+            ("20260703", (4_600_000,)),
+        ):
+            self.portfolio.change_day(day)
+            for equity in values:
+                self.b.cash = equity
+                self.portfolio.revalue()
+        self.portfolio.daily_summary()
+        data = self.portfolio.report.data()
+        self.assertAlmostEqual(data["maxDD"], 0.10)
+        self.assertEqual(data["maxDDDay"], "20260701")
+        self.assertEqual((data["maxLoss"], data["maxLossDay"]), (400_000, "20260702"))
+        self.assertEqual([d["drawdown"] for d in data["days"]], [0, 0, 0])
 
     def test_report_main_writes_once_no_credentials_or_warmup(self):
         def replay(strategy_cls, **kwargs):
@@ -1223,6 +1246,13 @@ class StrategyTests(unittest.TestCase):
             self.assertNotIn("fake_secret", self.output.getvalue())
             data = json.loads(html.split('id="report-data">')[1].split("</script>")[0])
             self.assertEqual([d["day"] for d in data["days"]], ["20260701"])
+            self.assertIsNone(data["maxDDDay"])
+            self.assertIsNone(data["maxLossDay"])
+            self.assertIn("权益回撤仅供复盘", html)
+            self.assertIn("权益回撤仅供复盘", self.output.getvalue())
+            for retired in ("回撤减半", "回撤停止", "首次停止日"):
+                self.assertNotIn(retired, html)
+                self.assertNotIn(retired, self.output.getvalue())
             self.assertIsNone(data["sharpe"])
             self.assertIn("没有成交", "".join(data["warnings"]))
             self.assertEqual(data["settings"]["max_adds"], 1)
@@ -1328,7 +1358,7 @@ class StrategyTests(unittest.TestCase):
         self.assertGreater(len(self.portfolio.activity), 0)
         self.sim.on_stop()
 
-    def test_budget_limits_and_remaining_risk_halved(self):
+    def test_budget_limits_and_remaining_stop_risk(self):
         budget = f.Budget(100_000, 100_000, 0, 0, 0, 1)
         for d in f.DIRECTIONS:
             limits = {}
@@ -1353,14 +1383,16 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(f.order_size(self.s, d, 1000, 2, budget, p), (7, "OK"))
             # 每手从市价到保护价的回吐为 40 元，另加 24 元成本，整笔浮盈不抵扣。
             self.assertEqual(f._risk(self.s, d, 1000, p.stop), 64)
-            self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(factor=0.5), p), (5, "OK"))
+            # 组合预算只剩 18 手，扣掉本仓 13 手后恰好还能加 5 手。
+            remaining = budget._replace(risk=4000 - 18 * 64)
+            self.assertEqual(f.order_size(self.s, d, 1000, 2, remaining, p), (5, "OK"))
             self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(available=11_500))[0], 1)
             self.assertEqual(
                 f.order_size(self.s, d, 1000, 2, budget._replace(margin=58_501)), (0, "保证金")
             )
             self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(chain=1936))[0], 1)
             self.assertEqual(
-                f.order_size(self.s, d, 1000, 2, budget._replace(risk=3937)), (0, "回撤预算")
+                f.order_size(self.s, d, 1000, 2, budget._replace(risk=3937)), (0, "止损风险预算")
             )
             self.assertEqual(f.order_size(self.s, d, 1000, 2, budget._replace(factor=0)), (0, "暂停"))
 
@@ -1408,6 +1440,39 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(f.size_note(limits, lots, reason), "品种保证金")
             self.assertEqual(limits["递减取整"], 32)
 
+    def test_guide_example_first_entry_two_adds_and_protection(self):
+        # 第 2.4 节沿用 V1 的入场价和加仓价，用 V2 参数逐步复算，多空镜像。
+        spec = f.contract_spec(CODE, "20260701", 1000, 5000)
+        for d in f.DIRECTIONS:
+            book = f.Book()
+            limits = {}
+            qty, reason = f.order_size(spec, d, 3000, 20, book.budget(spec), limits=limits)
+            self.assertEqual(
+                (qty, reason, limits["首仓保证金"], limits["品种风险"]), (50, "OK", 133, 106)
+            )
+            pos = book.positions[CODE] = f.Position(spec, d, 3000, 20)
+            pos.increase(0, qty, 3000, 20)
+            for move, line in ((39, -40), (40, -10), (60, 10)):
+                pos.trail(3000 + d * move, 20)
+                self.assertEqual(pos.stop, 3000 + d * line)
+            # 在 V1 原算例的极值处试算，2.5 ATR 跟踪使保本条件最多允许 16 手。
+            price = 3000 + d * 30
+            self.assertEqual(f.order_size(spec, d, price, 20, book.budget(spec), pos), (16, "OK"))
+            pos.trail(3000 + d * 70, 20)
+            self.assertEqual(pos.stop, 3000 + d * 20)
+            for layer, move, lots, net in ((1, 30, 33, 4708), (2, 40, 16, 1124)):
+                price = 3000 + d * move
+                pos.trail(price, 20)
+                book.margin = f._margin(spec, d, price) * pos.qty
+                book.available = book.equity - book.margin
+                self.assertEqual(f.order_size(spec, d, price, 20, book.budget(spec), pos), (lots, "OK"))
+                pos.increase(layer, lots, price, 20)
+                self.assertAlmostEqual(
+                    (d * (pos.stop - pos.avg) * spec.mult - f._cost(spec)) * pos.qty, net
+                )
+            pos.trail(3000 + d * 20, 20)
+            self.assertEqual((pos.qty, pos.reason, pos.target), (99, "TS", 0))
+
     def test_add_requires_new_profit_spacing_decreasing_and_breakeven(self):
         budget = self.b.budget(self.s)
         for d in f.DIRECTIONS:
@@ -1453,33 +1518,128 @@ class StrategyTests(unittest.TestCase):
                 self.portfolio.revalue()
                 self.assertEqual(self.b.factor, 1)
 
-    def test_daily_drawdown_boundaries_and_no_forced_liquidation(self):
+    def test_daily_loss_pauses_only_until_next_trading_day(self):
         b = self.b
+        b.peak = 4_000_000
         for equity, factor in ((2_955_001, 1), (2_955_000, 0), (3_000_000, 0)):
             b.equity = equity
             b.update_risk()
             self.assertEqual(b.factor, factor)
         self.assertTrue(b.paused)
+        self.assertEqual(b.risk_note(), "当日亏损暂停开加")
         self.portfolio.change_day("20260702")
         self.assertFalse(b.paused)
-        b.peak = 4_000_000
-        for equity, factor in ((3_800_001, 1), (3_800_000, 0.5), (3_800_001, 1), (3_680_001, 0.5)):
-            b.base = b.equity = equity
-            b.update_risk()
-            self.assertEqual(b.factor, factor)
-        p = b.positions[CODE] = self.position(1, 1000)
-        b.cash = b.base = 3_680_000
+        self.assertEqual((b.factor, b.risk_note()), (1, "允许评估开加"))
+        self.assertEqual(b.max_loss, 1_045_000)
+
+    def test_drawdown_boundaries_only_change_statistics(self):
+        # 令日初权益等于当前权益，排除日亏暂停。每手止损风险 1,224 元。
+        for d in f.DIRECTIONS:
+            self.reset_simulation()
+            b = self.b
+            b.peak = 4_000_000
+            for loss in (199_999, 200_000, 200_001, 319_999, 320_000, 320_001, 600_000):
+                with self.subTest(direction=d, loss=loss):
+                    b.cash = b.base = b.peak - loss
+                    self.portfolio.revalue()
+                    self.assertEqual((b.factor, b.risk_note()), (1, "允许评估开加"))
+                    lots = int(b.equity * 0.015 // 1224)
+                    self.assertEqual(f.order_size(self.s, d, 1000, 60, b.budget(self.s)), (lots, "OK"))
+                    self.assertAlmostEqual(b.max_dd, loss / 4_000_000)
+                    self.assertEqual(b.max_loss, loss)
+            b.cash = b.peak
+            self.portfolio.revalue()
+            self.assertAlmostEqual(b.max_dd, 0.15)
+            self.assertEqual((b.max_loss, b.risk_note()), (600_000, "允许评估开加"))
+
+    def submit_breakout_below_peak(self, d, peak):
+        self.reset_simulation()
+        self.sim.on_tick(tick())
+        self.portfolio.main = {"p": CODE}
+        series = self.portfolio.markets[CODE].series
+        series.valid = True
+        series.hour = f.Trend(T, 1000, 1000, 45, d, d, 20, 0, {d: 80, -d: 20}, {d: "B"}, {}, 80 * d)
+        self.b.peak = peak
         self.portfolio.revalue()
-        self.assertEqual((b.factor, b.halted, b.halt_day), (0, True, "20260702"))
-        self.assertIsNone(p.target)
-        self.assertAlmostEqual(b.max_dd, 0.08)
-        self.assertEqual(b.max_loss, 320_000)
-        b.cash = 4_000_000
-        self.portfolio.change_day("20260703")
-        self.assertEqual((b.factor, b.risk_note()), (0, "净值回撤暂停开加"))
-        self.assertIsNone(p.target)
-        p.trail(p.initial, 2)
-        self.assertEqual(p.reason, "SL")
+        self.portfolio.reserve(f.Signal(80, CODE, d, "B", 45, T))
+        self.sim.on_tick(tick(T + timedelta(seconds=1)))
+        self.assertEqual(self.sim.orders[0][1]["volume"], 48)
+
+    def test_partial_fill_crossing_drawdown_keeps_remainder_and_position(self):
+        # 盘中高点的 92% 为 2,999,936 元。首批 32 手手续费 64 元，恰好触及原 8% 线。
+        for d in f.DIRECTIONS:
+            self.submit_breakout_below_peak(d, 3_260_800)
+            self.assertLess(self.b.drawdown, 0.08)
+            self.sim.fill(1, 32, 1000, "A")
+            self.assertAlmostEqual(self.b.drawdown, 0.08)
+            self.sim.on_tick(tick(T + timedelta(seconds=2), 1000 - d))
+            self.assertGreater(self.b.drawdown, 0.08)
+            (order,) = self.b.pending.values()
+            self.assertEqual((order.qty, order.done), (48, 32))
+            self.assertFalse(self.sim.cancels)
+            self.sim.fill(1, 16, 1000, "B")
+            position = self.b.positions[CODE]
+            self.assertEqual((position.qty, position.target), (48, None))
+            self.assertFalse(self.b.pending)
+            self.sim.on_tick(tick(T + timedelta(seconds=3), position.initial))
+            self.assertEqual((position.reason, self.sim.orders[-1][0]), ("SL", "close"))
+            self.sim.fill(2, 48, position.initial)
+            self.assertFalse(self.b.positions or self.b.pending)
+
+    def test_deep_drawdown_allows_entry_add_and_strategy_exit_in_both_directions(self):
+        for d in f.DIRECTIONS:
+            self.submit_breakout_below_peak(d, 4_000_000)
+            sim, book = self.sim, self.b
+            self.assertEqual(book.max_dd, 0.25)
+            # 首仓终态先到，实成分两笔到，重复回报不应改变仓位。
+            done = SimpleNamespace(order_id=1, instrument_id=CODE, traded_volume=48, status="全部成交")
+            sim.on_order(done)
+            self.assertFalse(book.positions)
+            sim.fill(1, 24, 1000, "A")
+            sim.fill(1, 24, 1000, "A")
+            self.assertEqual(book.positions[CODE].qty, 24)
+            sim.fill(1, 24, 1000, "B")
+            pos = book.positions[CODE]
+            self.assertEqual((pos.qty, pos.target), (48, None))
+            sim.on_tick(tick(T + timedelta(seconds=50), 1000 + 200 * d))
+            self.assertTrue(book.over_limit)
+            sim.on_tick(tick(T + timedelta(seconds=59), 1000 + 100 * d))
+            self.assertFalse(book.over_limit)
+            self.portfolio.reserve(f.Signal(80, CODE, d, "B", 45, T + M))
+            sim.on_tick(tick(T + M, 1000 + 100 * d))
+            self.assertEqual(sim.orders[1][1]["volume"], 32)
+            # 加仓实成先到，终态后到。触及移动保护前没有平仓指令。
+            sim.fill(2, 32, 1000 + 100 * d)
+            sim.on_order(
+                SimpleNamespace(order_id=2, instrument_id=CODE, traded_volume=32, status="全部成交")
+            )
+            self.assertEqual((pos.qty, pos.target, pos.stop), (80, None, 1000 + 87 * d))
+            self.assertFalse(sim.cancels or book.pending)
+            self.assertEqual([kind for kind, _ in sim.orders], ["open", "open"])
+            sim.on_tick(tick(T + M + timedelta(seconds=1), pos.stop))
+            self.assertEqual((pos.reason, pos.target, sim.orders[2][0]), ("TS", 0, "close"))
+            sim.fill(3, 50, pos.stop)
+            sim.on_tick(tick(T + M + timedelta(seconds=2), pos.stop))
+            sim.fill(4, 30, pos.stop)
+            self.assertEqual(book.fills["TS", None, d], 80)
+            self.assertFalse(book.positions or book.pending)
+            self.assertEqual(book.risk_note(), "允许评估开加")
+            sim.finish()
+            data = self.portfolio.report.data()
+            self.assertEqual(data["maxDDDay"], "20260701")
+            self.assertGreater(data["maxDD"], 0.25)
+            self.assertEqual(data["maxLoss"], 1_000_096)
+            fills = data["trades"][0]["fills"]
+            self.assertEqual(len(fills), 5)
+            self.assertEqual(fills[0]["dd_before"], 0.25)
+            self.assertAlmostEqual(fills[1]["dd_before"], (1_000_000 + 48) / 4_000_000)
+            self.assertAlmostEqual(fills[2]["dd_before"], (1_000_096 - 48_000) / 4_000_000)
+            self.assertEqual(data["riskMinutes"], {"允许评估开加": 1})
+            html = reporting.report_html(data)
+            self.assertIn("首仓前回撤", html)
+            self.assertIn("成交前回撤", html)
+            for obsolete in ("haltDay", "halve_dd", "stop_dd", "净值回撤暂停开加", "新增风险减半"):
+                self.assertNotIn(obsolete, html)
 
     def test_same_price_ticks_continue_exits_over_fifty(self):
         for d in f.DIRECTIONS:

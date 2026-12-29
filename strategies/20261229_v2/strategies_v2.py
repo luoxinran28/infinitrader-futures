@@ -459,17 +459,14 @@ def order_size(spec, direction, price, atr, budget, position=None, limits=None):
     risk_per_lot = _risk(spec, direction, price, stop)
     if stop <= 0 or direction * (price - stop) <= 0:
         return 0, "止损"
-    # 浮盈不能抵扣市价到止损的回撤。先扣原有持仓风险，再缩减新增手数。
+    # 浮盈不能抵扣市价到保护价的风险。扣除原有持仓风险后，按剩余额度算手数。
     existing_risk = held * risk_per_lot
-    risk_lots = {
-        key: floor((value - existing_risk) * budget.factor / risk_per_lot)
-        for key, value in risks.items()
-    }
+    risk_lots = {key: floor((value - existing_risk) / risk_per_lot) for key, value in risks.items()}
     if limits is not None:
         limits.update(risk_lots)
     maximum = min(maximum, min(risk_lots.values()))
     if maximum < 1:
-        return 0, "回撤预算"
+        return 0, "止损风险预算"
     for qty in range(maximum, 0, -1):
         if position:
             # 在保护价一次性平清后，整轮持仓至少净保本。
@@ -517,35 +514,33 @@ class Book:
         self.realized = Counter()
         self.cash = self.equity = self.base = CONFIG["capital"]
         self.peak = self.equity
-        self.max_dd = self.fees = self.margin = 0.0
-        self.max_loss = 0.0
-        self.halt_day = None
+        self.drawdown = self.max_dd = self.max_loss = 0.0
+        self.fees = self.margin = 0.0
         self.risk_minutes = Counter()
         self.available = self.cash
         self.seq = 0
-        self.factor = 1.0
         self.attribution = Attribution()
-        self.paused = self.halted = False
-        self.halved = self.over_limit = False
+        self.paused = self.over_limit = False
+
+    @property
+    def factor(self):
+        """开加仓只在日亏暂停或存量超限时关闭，允许时使用全部剩余预算。"""
+        return 0 if self.paused or self.over_limit else 1
 
     def risk_note(self):
-        if self.halted:
-            return "净值回撤暂停开加"
         if self.paused:
             return "当日亏损暂停开加"
-        if not self.factor:
+        if self.over_limit:
             return "保证金或风险超限"
-        return "新增风险减半" if self.factor < 1 else "允许评估开加"
+        return "允许评估开加"
 
     def update_risk(self):
-        self.peak = max(self.peak, self.base, self.equity)
-        drawdown = 1 - self.equity / self.peak
-        self.max_dd = max(self.max_dd, drawdown)
-        self.max_loss = max(self.max_loss, self.peak - self.equity)
         self.paused |= self.equity <= self.base * (1 - CONFIG["daily_loss"])
-        self.halted |= drawdown + 1e-12 >= CONFIG["stop_dd"]
-        self.halved = drawdown + 1e-12 >= CONFIG["halve_dd"]
-        self.factor = 0 if self.paused or self.halted else 0.5 if self.halved else 1.0
+        # 权益高点、回撤比例和回吐金额只用于统计，不参与交易决策。
+        self.peak = max(self.peak, self.base, self.equity)
+        self.drawdown = 1 - self.equity / self.peak
+        self.max_dd = max(self.max_dd, self.drawdown)
+        self.max_loss = max(self.max_loss, self.peak - self.equity)
 
     def check_limits(self):
         """费率变化或回报后重新核算。存量超限停止增仓，新成交突破预算触发减险。"""
@@ -570,7 +565,6 @@ class Book:
             or any(loss > self.equity * CONFIG["chain_risk"] for loss in chains.values())
         )
         if self.over_limit:
-            self.factor = 0
             self.stats["存量超限"] += 1
             for code in self.new_fills:
                 if code in self.positions:
@@ -664,6 +658,8 @@ class Book:
                 "qty": qty,
                 "price": price,
                 "fee": fee,
+                # 本笔回报入账前最近一次估值，不含本笔成交和手续费的影响。
+                "dd_before": self.drawdown,
                 "net": pnl,
                 "left": position.qty,
                 "ref": request.ref,
@@ -985,9 +981,6 @@ class Portfolio:
         book.available = book.equity - book.margin
         book.update_risk()
         book.check_limits()
-        if book.halted and book.halt_day is None:
-            book.halt_day = self.day
-            print(f"[V2风控] {self.day} 触发回撤停止，权益{book.equity:.2f} 高点{book.peak:.2f}")
 
     def daily_summary(self):
         """每日打印一次账户概况，累计数据在最终汇总中展开。"""
@@ -1089,7 +1082,7 @@ class Portfolio:
                 book.stats["持仓无新信号分钟"] += 1
         self.revalue()
         if active:
-            # 每次组合分钟复核只记一个主因，超限暂停不混入日亏或本轮停止。
+            # 每次组合分钟复核只记一个主因，日亏暂停优先于存量超限。
             book.risk_minutes[book.risk_note()] += 1
             book.attribution.mark(book, self.day)
         for signal in sorted(signals, key=lambda item: (-item.score, item.code)):
@@ -1240,7 +1233,7 @@ class Portfolio:
             print(f"  {product} {side(direction)} | 已实现含费用{pnl:+.2f}")
         print("[V2测算分布] 品种/方向/首仓手数组的交易日数", dict(self.activity))
         print("[V2统计]", dict(book.stats))
-        print("[V2风控分钟]", dict(book.risk_minutes), "首次停止日", book.halt_day or "未触发")
+        print("[V2风控分钟]", dict(book.risk_minutes))
         print(
             "[V2汇总]",
             START,

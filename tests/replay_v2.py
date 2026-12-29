@@ -189,16 +189,29 @@ def observe(strategy, module):
     book = portfolio.book
     start, end = module.START.replace("-", ""), module.END.replace("-", "")
     minutes = Counter()
-    audit = {"minutes": minutes, "max_loss": 0, "halt_day": None, "protection": []}
+    audit = {
+        "minutes": minutes,
+        "max_loss": 0,
+        "max_loss_day": None,
+        "max_dd": 0,
+        "max_dd_day": None,
+        "protection": [],
+    }
+    peak = module.CONFIG["capital"]
     update_risk = book.update_risk
     close_minute = portfolio.close_minute
 
     def update():
+        nonlocal peak
         update_risk()
         if start <= portfolio.day < end:
-            audit["max_loss"] = max(audit["max_loss"], book.peak - book.equity)
-            if book.halted and not audit["halt_day"]:
-                audit["halt_day"] = portfolio.day
+            peak = max(peak, book.equity)
+            loss = peak - book.equity
+            if loss > audit["max_loss"]:
+                audit["max_loss"], audit["max_loss_day"] = loss, portfolio.day
+            drawdown = 1 - book.equity / peak
+            if drawdown > audit["max_dd"]:
+                audit["max_dd"], audit["max_dd_day"] = drawdown, portfolio.day
 
     def close():
         close_minute()
@@ -281,9 +294,12 @@ def check(data, audit, plan, stress):
     for row in days:
         if abs(row["equity"] - capital - sum(row["net"].values())) > 0.005:
             raise ValueError(f"{row['day']} 品种贡献与权益不符")
+    if abs(audit["max_dd"] - data["maxDD"]) > 1e-12:
+        raise ValueError("盘中最大回撤与逐笔估值不符")
     if "riskMinutes" in data and (
         audit["minutes"] != data["riskMinutes"]
-        or audit["halt_day"] != data["haltDay"]
+        or audit["max_dd_day"] != data["maxDDDay"]
+        or audit["max_loss_day"] != data["maxLossDay"]
         or abs(audit["max_loss"] - data["maxLoss"]) > 0.005
     ):
         raise ValueError("报告与盘中复核不符")
@@ -301,7 +317,8 @@ def check(data, audit, plan, stress):
         "收益率": f"{net / capital:.4%}",
         "最大回撤": f"{data['maxDD']:.5%}",
         "最大回吐": round(audit["max_loss"], 2),
-        "首次停止新增交易日": audit["halt_day"],
+        "最大回撤交易日": audit["max_dd_day"],
+        "最大回吐交易日": audit["max_loss_day"],
         "复核分钟": sum(minutes.values()),
         "超限暂停": f"{minutes['保证金或风险超限'] / sum(minutes.values()):.5%}" if minutes else None,
         "费用": round(fees, 2),
@@ -338,11 +355,12 @@ def run(args):
             for k in ("REPLAY_FROM", "START", "OUT_OF_SAMPLE", "END")
         ):
             raise ValueError("对照组日期不一致")
-        if (
-            any(module.CONFIG[k] != config.CONFIG[k] for k in module.CONFIG if k not in BUDGET)
-            or module.TERMS != config.TERMS
-        ):
-            raise ValueError("三组须使用相同本金、成本、非预算参数及逐日覆盖")
+        # 前两组保留 V1 的账户回撤规则，其余共用参数仍须一致。
+        shared = module.CONFIG.keys() - BUDGET
+        if version == "v1":
+            shared -= {"halve_dd", "stop_dd"}
+        if any(module.CONFIG[k] != config.CONFIG.get(k) for k in shared) or module.TERMS != config.TERMS:
+            raise ValueError("三组须使用相同本金、成本、共用非预算参数及逐日覆盖")
         universe = {p: config.PRODUCTS[p] for p in products}
         module.PRODUCTS = reports.PRODUCTS = universe
         reports.PRODUCT_NAMES = config.PRODUCT_NAMES
