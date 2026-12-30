@@ -812,8 +812,8 @@ class ReplayTests(unittest.TestCase):
                     f"{20000 + i * 100},{bid},20,{ask},40,30000,20\n"
                 )
 
-    def replay(self, *args):
-        script = Path(__file__).with_name("replay_v2.py")
+    def replay(self, *args, script=None):
+        script = script or Path(__file__).with_name("replay_v2.py")
         return subprocess.run(
             [sys.executable, "-X", "utf8", str(script), "--ticks", str(self.root), *args],
             check=False,
@@ -821,6 +821,63 @@ class ReplayTests(unittest.TestCase):
             encoding="utf-8",
             timeout=30,
         )
+
+    def test_replay_mode_and_cpu_limit_arguments(self):
+        for limit in ("0", "-1", "101", "60.5", "abc"):
+            result = self.replay("--cpu-limit", limit)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--cpu-limit", result.stderr)
+            self.assertNotIn("仅使用本地 Tick", result.stdout)
+        conflict = self.replay("--v2-only", "--compare")
+        self.assertEqual(conflict.returncode, 2)
+        self.assertIn("--compare", conflict.stderr)
+        self.assertNotIn("仅使用本地 Tick", conflict.stdout)
+
+    def test_cpu_limiter_credits_io_wait_and_skips_unlimited(self):
+        with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+            replay = importlib.import_module("replay_v2")
+        with patch.object(replay, "time") as clock:
+            clock.process_time.return_value = clock.perf_counter.return_value = 0
+            limiter = replay.CpuLimiter(60)
+            clock.process_time.return_value = 0.06
+            clock.perf_counter.return_value = 0.07
+            limiter.wait()
+            # 已有 10 毫秒的 I/O 等待，只需补 30 毫秒就达到 60%。
+            self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.03)
+            clock.sleep.reset_mock()
+            clock.process_time.return_value = 0.12
+            clock.perf_counter.return_value = 0.30
+            limiter.wait()
+            clock.sleep.assert_not_called()
+            unlimited = replay.CpuLimiter(100)
+            clock.process_time.return_value = 1.12
+            clock.perf_counter.return_value = 1.30
+            unlimited.wait(finish=True)
+            clock.sleep.assert_not_called()
+
+    def test_single_v2_save_needs_no_v1_or_sdk_and_writes_only_normal(self):
+        for code in f.contracts():
+            self.cache(code, "20260622")
+        # 只复制回放脚本和 V2 源码，输出留在本测试的临时目录中。
+        script = self.root / "tests" / "replay_v2.py"
+        script.parent.mkdir()
+        shutil.copy(Path(__file__).with_name(script.name), script)
+        src = Path(f.__file__).parent
+        dest = self.root / "strategies" / src.name
+        dest.mkdir(parents=True)
+        for path in src.glob("*_v2.py"):
+            shutil.copy(path, dest)
+        result = self.replay("--v2-only", "--cpu-limit", "100", "--save", script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("每进程单核目标100%", result.stdout)
+        self.assertIn("[回放耗时]", result.stdout)
+        (folder,) = (self.root / "backtest_reports").glob("validation_v2_*")
+        self.assertEqual({p.name for p in folder.iterdir()}, {"v2_normal.json", "v2_normal.html"})
+        data = json.loads((folder / "v2_normal.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["summary"]["方案"], "V2方案B")
+        self.assertEqual(data["summary"]["撮合"], "买一卖一全量")
+        self.assertEqual(data["ticks"], 2 * sum(len(p.months) for p in config.PRODUCTS.values()))
+        self.assertIn("离线复核", (folder / "v2_normal.html").read_text(encoding="utf-8"))
 
     def test_four_products_require_real_coverage_in_evaluation(self):
         for code in f.contracts():
@@ -846,8 +903,9 @@ class ReplayTests(unittest.TestCase):
             result = self.replay(*args)
             self.assertEqual(result.returncode, 0, result.stderr)
             rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
-            self.assertEqual(len(rows), 6)
-            self.assertEqual(len({(r["方案"], r["撮合"]) for r in rows}), 6)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["方案"], rows[0]["撮合"]), ("V2方案B", "买一卖一全量"))
+            self.assertIn("并发1 每进程单核目标60%", result.stdout)
             for row in rows:
                 self.assertEqual(list(row["分品种"]), products)
                 self.assertEqual((row["交易日"], row["复核分钟"]), (1, 1))
@@ -875,10 +933,17 @@ class ReplayTests(unittest.TestCase):
                     last = round(base + direction * delta * settings.tick_size, 2)
                     quotes.append((minute * 60 + (0 if i == 22 else 59), last))
                 self.cache(code, day.strftime("%Y%m%d"), quotes)
-        result = self.replay("--four")
+        result = self.replay("--four", "--compare", "--cpu-limit", "100")
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(len({(r["方案"], r["撮合"]) for r in rows}), 6)
         normal, stress = [row for row in rows if row["方案"] == "V2方案B"]
+        # 同一批 Tick 限速、单独回放，逐项核对常规组结果。
+        single = self.replay("--four", "--v2-only", "--cpu-limit", "60")
+        self.assertEqual(single.returncode, 0, single.stderr)
+        summary = [json.loads(line) for line in single.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual(summary, [normal])
         for row in (normal, stress):
             self.assertEqual((row["交易日"], row["有效主力小时"], row["方向切换"]), (4, 48, 8))
             self.assertEqual((row["首仓"], row["持仓"]), (4, []))

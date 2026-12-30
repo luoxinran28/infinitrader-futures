@@ -1,10 +1,11 @@
-"""V2 验收专用。只读本地 PythonLAB CSV，三组各跑常规和盘口限量加一跳，不加载 SDK。"""
+"""只读本地 PythonLAB CSV，默认只回放 V2 方案 B 常规撮合，不加载 SDK。"""
 
 import argparse
 import csv
 import importlib
 import json
 import sys
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from copy import deepcopy
@@ -17,7 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 V1 = ROOT / "strategies" / "20261221_v1"
 V2 = ROOT / "strategies" / "20261229_v2"
-PLANS = ("V1原配置", "只换激进预算", "V2方案B")
+PLANS = {"v1": "V1原配置", "budget": "只换激进预算", "v2": "V2方案B"}
 BUDGET = (
     "initial_margin",
     "product_margin",
@@ -26,6 +27,41 @@ BUDGET = (
     "chain_risk",
     "portfolio_risk",
 )
+
+
+class CpuLimiter:
+    """用进程 CPU 时间与实际耗时控制平均单核占用，不改变行情时间和交易回调。"""
+
+    def __init__(self, limit):
+        self.share = limit / 100
+        self.started = self.wall = time.perf_counter()
+        self.cpu_started = self.cpu = time.process_time()
+
+    def wait(self, finish=False):
+        if self.share == 1:
+            return
+        cpu = time.process_time()
+        used = cpu - self.cpu
+        # 每约 50 毫秒调整一次。磁盘读取等自然等待已经计入实际耗时。
+        if not finish and used < 0.05 * self.share:
+            return
+        deadline = self.wall + used / self.share
+        now = time.perf_counter()
+        # 系统唤醒稍晚时，下一次少等相应的时间。长时间空闲后重新计时。
+        self.wall = max(now, deadline)
+        self.cpu = cpu
+        if deadline > now:
+            time.sleep(deadline - now)
+
+    def summary(self, plan, count):
+        self.wait(finish=True)
+        elapsed = time.perf_counter() - self.started
+        used = time.process_time() - self.cpu_started
+        print(
+            f"[回放耗时] {plan} {count}条 Tick 实耗{elapsed:.2f}秒 "
+            f"CPU用时{used:.2f}秒 平均单核占用{used / elapsed:.1%}",
+            flush=True,
+        )
 
 
 @dataclass(slots=True)
@@ -77,7 +113,7 @@ def daily_files(root, config, products):
     return dict(sorted(files.items()))
 
 
-def read_ticks(path, code, day):
+def read_ticks(path, code, day, limiter):
     """当前缓存按 Unix 毫秒记录时刻。显式换算北京时间，与运行机器的时区无关。"""
     midnight = datetime.fromisoformat(day)
     base = (midnight - datetime(1970, 1, 1, 8)) // timedelta(milliseconds=1)
@@ -115,6 +151,8 @@ def read_ticks(path, code, day):
                     previous = row[trading]
                     trading_day = date.fromisoformat(previous).strftime("%Y%m%d")
                 count += 1
+                if count % 1024 == 0:
+                    limiter.wait()
                 yield Tick(
                     midnight + timedelta(milliseconds=ms),
                     code,
@@ -334,8 +372,10 @@ def check(data, audit, plan, stress):
 
 
 def run(args):
-    plan, products, files = args
-    version = "v2" if plan == PLANS[2] else "v1"
+    key, products, files, compare, cpu_limit = args
+    plan = PLANS[key]
+    version = "v2" if key == "v2" else "v1"
+    limiter = CpuLimiter(cpu_limit)
     base = SimpleNamespace(
         BaseParams=SimpleNamespace,
         BaseState=SimpleNamespace,
@@ -365,11 +405,11 @@ def run(args):
         module.PRODUCTS = reports.PRODUCTS = universe
         reports.PRODUCT_NAMES = config.PRODUCT_NAMES
         module.CONFIG = reports.CONFIG = dict(module.CONFIG)
-        if plan == PLANS[1]:
+        if key == "budget":
             module.CONFIG.update({k: config.CONFIG[k] for k in BUDGET})
         module.print = lambda *args, **kwargs: None
         strategies, audits = [], []
-        for stress in (False, True):
+        for stress in ((False, True) if compare else (False,)):
             strategy = getattr(module, version.upper())()
             strategy.stress = stress
             strategy.backtest_enabled = True
@@ -405,19 +445,25 @@ def run(args):
                         )
 
         module.Position.trail = record
-        normal, stress = strategies
+        callbacks = [strategy.on_tick for strategy in strategies]
         count = 0
         for index, (day, paths) in enumerate(files.items(), 1):
-            ticks = [tick for code, path in paths.items() for tick in read_ticks(path, code, day)]
+            ticks = [
+                tick for code, path in paths.items() for tick in read_ticks(path, code, day, limiter)
+            ]
             ticks.sort(key=lambda t: t.datetime)
+            limiter.wait()
             count += len(ticks)
-            for tick in ticks:
-                normal.on_tick(tick)
-                stress.on_tick(tick)
+            for number, tick in enumerate(ticks, 1):
+                for on_tick in callbacks:
+                    on_tick(tick)
+                if number % 1024 == 0:
+                    limiter.wait()
             ticks.clear()
+            limiter.wait()
             if index % 10 == 0 or index == len(files):
                 print(f"[逐日回放] {plan} {index}/{len(files)} {day} 累计{count}条", flush=True)
-        results = []
+        results = {}
         for strategy, audit in zip(strategies, audits):
             strategy.finish()
             data = strategy.portfolio.report.data()
@@ -426,16 +472,17 @@ def run(args):
             check_fills(data, module)
             data["summary"] = check(data, audit, plan, strategy.stress)
             data["ticks"] = count
-            results.append(data)
+            name = key + ("_stress" if strategy.stress else "_normal")
+            results[name] = data
+        limiter.summary(plan, count)
         return results
 
 
 def save_results(folder, results, products, reports):
-    """只处理进程返回的复盘副本，标清本地撮合口径。"""
+    """只处理复盘副本，标清本地撮合口径。"""
     folder.mkdir(parents=True)
-    for i, result in enumerate(results):
+    for name, result in results.items():
         data = deepcopy(result)
-        name = ("v1", "budget", "v2")[i // 2] + ("_stress" if i % 2 else "_normal")
         data["warnings"].insert(
             0,
             f"离线复核，仅含 {'、'.join(products)}。{data['summary']['撮合']}，"
@@ -453,44 +500,14 @@ def save_results(folder, results, products, reports):
     print("本地验证明细", folder)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ticks", type=Path, default=ROOT / "ticks")
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--three", action="store_true", help="仅验收 au、ru、jd")
-    group.add_argument("--four", action="store_true", help="验收全部四品种，忽略当前分组")
-    parser.add_argument("--workers", type=int, default=1, choices=(1, 2, 3), help="同时回放的组数")
-    parser.add_argument(
-        "--save", action="store_true", help="在忽略目录保留本次核对明细和两份 V2 离线报告"
-    )
-    args = parser.parse_args()
-    with patch.object(sys, "path", [str(V2), *sys.path]):
-        config = importlib.import_module("configs_v2")
-        reports = importlib.import_module("reports_v2")
-    products = tuple(config.ALL_PRODUCTS if args.four else config.PRODUCTS)
-    if args.three:
-        products = ("au", "ru", "jd")
-    print("仅使用本地 Tick，验证品种", "、".join(products), flush=True)
-    try:
-        files = daily_files(args.ticks, config, products)
-    except (FileNotFoundError, ValueError) as exc:
-        parser.error(str(exc))
-    jobs = [(plan, products, files) for plan in PLANS]
-    with ProcessPoolExecutor(args.workers) as pool:
-        results = [data for pair in pool.map(run, jobs) for data in pair]
-    # 仅预热有文件也不能把品种贡献填成 0。以 V2 实际进入评估期的有效行情为准。
-    absent = results[-1]["absent"]
-    if absent:
-        parser.error(f"评估期未收到 {'、'.join(absent)} 的有效 Tick，停止本组，不补值")
-    reference = results[0]
-    for data in results:
-        print(json.dumps(data["summary"], ensure_ascii=False))
-        print("重复小时记录", data["audit"]["duplicate_hours"])
-        for warning in data["warnings"]:
-            print("[复核警告]", warning)
+def compare_results(results):
+    """按同一批行情核对各组的选月与方向。"""
+    reference = results["v2_normal"]
     hours = [h for h in reference["hours"] if len(h) > 4]
     leaders = [(d["day"], d["leaders"]) for d in reference["days"]]
-    for data in results[1:]:
+    for data in results.values():
+        if data is reference:
+            continue
         if (
             data["ticks"] != reference["ticks"]
             or [(d["day"], d["leaders"]) for d in data["days"]] != leaders
@@ -498,6 +515,68 @@ def main():
             raise ValueError("行情数量、交易日或选月不一致")
         if [h for h in data["hours"] if len(h) > 4] != hours or data["turns"] != reference["turns"]:
             raise ValueError("主力方向或评分不一致")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ticks", type=Path, default=ROOT / "ticks")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--three", action="store_true", help="仅验收 au、ru、jd")
+    group.add_argument("--four", action="store_true", help="验收全部四品种，忽略当前分组")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--v2-only", dest="compare", action="store_false", help="只跑 V2 方案 B 常规撮合（默认）"
+    )
+    mode.add_argument("--compare", action="store_true", help="显式启用三种方案的常规、压力六组对照")
+    parser.set_defaults(compare=False)
+    parser.add_argument(
+        "--workers", type=int, default=1, choices=(1, 2, 3), help="仅对照时生效，同时回放的方案数（默认 1）"
+    )
+    parser.add_argument(
+        "--cpu-limit",
+        type=int,
+        default=60,
+        metavar="PERCENT",
+        help="每个回放进程的平均单核占用目标（1 至 100，默认 60，100 不限速）",
+    )
+    parser.add_argument("--save", action="store_true", help="保存本次核对明细和 V2 离线报告")
+    args = parser.parse_args()
+    if not 1 <= args.cpu_limit <= 100:
+        parser.error("--cpu-limit 必须是 1 至 100 的整数")
+    with patch.object(sys, "path", [str(V2), *sys.path]):
+        config = importlib.import_module("configs_v2")
+        reports = importlib.import_module("reports_v2")
+    products = tuple(config.ALL_PRODUCTS if args.four else config.PRODUCTS)
+    if args.three:
+        products = ("au", "ru", "jd")
+    print("仅使用本地 Tick，验证品种", "、".join(products), flush=True)
+    mode_name = "三种方案常规及压力撮合" if args.compare else "V2方案B 常规撮合"
+    workers = args.workers if args.compare else 1
+    print(f"[回放设置] {mode_name} 并发{workers} 每进程单核目标{args.cpu_limit}%", flush=True)
+    try:
+        files = daily_files(args.ticks, config, products)
+    except (FileNotFoundError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.compare:
+        jobs = [(key, products, files, True, args.cpu_limit) for key in PLANS]
+        results = {}
+        with ProcessPoolExecutor(workers) as pool:
+            for batch in pool.map(run, jobs):
+                results.update(batch)
+    else:
+        # 日常回测只读一遍行情，不启动进程池，也不构造压力账户。
+        results = run(("v2", products, files, False, args.cpu_limit))
+    # 仅预热有文件也不能把品种贡献填成 0。以 V2 实际进入评估期的有效行情为准。
+    absent = results["v2_normal"]["absent"]
+    if absent:
+        parser.error(f"评估期未收到 {'、'.join(absent)} 的有效 Tick，停止本组，不补值")
+    if args.compare:
+        compare_results(results)
+    for data in results.values():
+        print(json.dumps(data["summary"], ensure_ascii=False))
+        print("重复小时记录", data["audit"]["duplicate_hours"])
+        for warning in data["warnings"]:
+            print("[复核警告]", warning)
     if args.save:
         folder = ROOT / "backtest_reports" / f"validation_v2_{datetime.now():%Y%m%d_%H%M%S_%f}"
         save_results(folder, results, products, reports)

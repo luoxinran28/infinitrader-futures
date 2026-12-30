@@ -1,6 +1,6 @@
 # V2 · 无限易商品期货双向波段
 
-当前版本在 [strategies/20261229_v2/](strategies/20261229_v2/)。当前分组回测先跑黄金、天然橡胶（8 个合约），再跑鸡蛋、棕榈油（6 个合约）。在 `configs_v2.py` 中切换两行 `ACTIVE_PRODUCTS` 的注释，每次只启用一行，每组共用 **300 万元模拟本金**。PythonLAB 做历史模拟，PythonGO 只读观察，不接管手工仓，不发单、撤单或自动止损。
+当前版本在 [strategies/20261229_v2/](strategies/20261229_v2/)。当前分组回测先跑黄金、天然橡胶（8 个合约），再跑鸡蛋、棕榈油（6 个合约）。在 `configs_v2.py` 中切换两行 `ACTIVE_PRODUCTS` 的注释，每次只启用一行，每组共用 **300 万元模拟本金**。日常回测使用本地 `replay_v2.py`，需要平台复核时使用 PythonLAB。PythonGO 只读观察，不接管手工仓，不发单、撤单或自动止损。
 
 - [策略说明](strategies/20261229_v2/docs/strategy_guide_v2.md)沿用 V1 章节。B 方案的首价保护、移动止损和长休市前降险见 2.3 节，多空算例及仓位预算见 2.4 节和第 5 节。
 - [开发与部署说明](strategies/20261229_v2/docs/code_guide_v2.md)介绍 Windows 安装、模块调用、缓存补缺、事件顺序、日志、复盘和排错。
@@ -39,19 +39,22 @@ ruff check strategies tests
 ruff format --check strategies tests
 ```
 
-安装 Ruff 后再运行后两条。历史对照另用 [tests/replay_v2.py](tests/replay_v2.py)，只读本地 `ticks/`，不登录、不补下载。默认跟随当前分组。使用 `--four` 可复核四品种合并结果。若某个候选合约全程没有文件，或某个品种在评估期没有有效行情，脚本会报出代码并停止。可用 `--ticks` 指定另一个 Tick 根目录。
+安装 Ruff 后再运行后两条。
+
+## 日常历史回测
+
+**V2 方案 B 已确认。** 在仓库根目录使用 [tests/replay_v2.py](tests/replay_v2.py)，只读本地 `ticks/`，不登录、不补下载。按当前分组运行一个常规撮合账户。
 
 ```bash
-python tests/replay_v2.py --save
+python tests/replay_v2.py --v2-only --cpu-limit 60 --save
 ```
 
-研究背景中的四品种历史结果来自采用 B 方案前的代码。当前脚本第三组为 `V2方案B`。仅复核黄金、橡胶和鸡蛋时显式执行下列命令。结果只代表三品种，不能直接推算棕榈油贡献。
+- `--v2-only` 和 `--cpu-limit 60` 已是默认值，可简写为 `python tests/replay_v2.py --save`。行情只读一遍，保留逐笔核对。使用 `--save` 在 `backtest_reports/validation_v2_*/` 生成 `v2_normal.json` 和 `v2_normal.html`。
+- `--cpu-limit` 取 1 至 100 的整数，控制每个回放进程平均占用一个核心的百分比。希望进一步降温可用 `40`，`100` 关闭限速。查看 `[回放耗时]` 核对 Tick 条数、实际用时和平均单核占用。瞬时占用可能高于目标。
+- `--ticks` 可指定另一个 Tick 根目录。`--four` 合并四品种，`--three` 只看黄金、天然橡胶和鸡蛋。若某个候选合约全程没有文件，或某个品种在评估期没有有效行情，脚本会报出代码并停止。
+- 仅需重新对照时用 `--compare` 替换 `--v2-only`，运行三种方案各两种撮合。研究背景中的旧结果需用当时版本复核。详见[回测与排错](strategies/20261229_v2/docs/code_guide_v2.md#7-测试与排错)。
 
-```bash
-python tests/replay_v2.py --three --workers 3 --save
-```
-
-`--workers` 默认 1，内存充足可用 3。前两个对照组沿用 V1 的账户控制，当前 V2 组只统计权益回撤。`--save` 在 `backtest_reports/validation_v2_*/` 生成六份核对明细及 `v2_normal.html`、`v2_stress.html`。不提交行情缓存、密钥、账户快照或本地报告。
+不提交行情缓存、密钥、账户快照或本地报告。
 
 ## Windows 部署
 

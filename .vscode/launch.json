@@ -9,6 +9,15 @@
             "args": ["discover", "-s", "tests", "-v"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal"
+        },
+        {
+            "name": "V2 方案 B · 本地回测（单核 60%）",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/tests/replay_v2.py",
+            "args": ["--v2-only", "--cpu-limit", "60", "--save"],
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal"
         }
     ]
 }
