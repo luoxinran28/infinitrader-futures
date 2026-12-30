@@ -4,10 +4,11 @@ import json
 import os
 from collections import Counter
 from datetime import date, datetime
-from getpass import getpass
+from getpass import GetPassWarning, getpass
 from importlib import import_module
 from pathlib import Path
 from statistics import mean, stdev
+from warnings import catch_warnings, simplefilter
 
 from configs_v2 import (
     CONFIG,
@@ -21,7 +22,7 @@ from configs_v2 import (
     VERSION,
     side,
 )
-from fetch_data_v2 import local_first
+from fetch_data_v2 import DownloadAccount, local_first
 
 
 # 日终截取账本，回放结束后只写一份自包含报告。
@@ -44,6 +45,7 @@ class BacktestReport:
         self.risk_minutes = {}
         self.last_hour = {}
         self.received = set()
+        self.download_warnings = []
         self.fees = 0
 
     def begin_day(self, portfolio):
@@ -173,6 +175,9 @@ class BacktestReport:
         returns = []
         days = []
         warnings = []
+        if self.download_warnings:
+            warnings.append("部分行情未取得，仅按可用数据回放。主力选择、收益和风险统计可能受影响。")
+            warnings.extend(self.download_warnings)
         for row in self.days:
             equity = row["equity"]
             peak = max(peak, equity)
@@ -1097,6 +1102,66 @@ render();
 </script></body></html>"""
 
 
+def hidden_input(label):
+    """终端不能隐藏输入时，禁止 getpass 回退到明文回显。"""
+    try:
+        with catch_warnings():
+            simplefilter("error", GetPassWarning)
+            return getpass(label).strip()
+    except (EOFError, OSError, GetPassWarning):
+        return ""
+
+
+def prompt_account():
+    """已有账号轮完后可补一组，空输入或无法隐藏输入时直接跳过。"""
+    print("[V2取数] 已尝试全部行情账号，可临时补充一组密钥，仅本次运行有效。")
+    key = hidden_input("QuantFair AccessKey（回车跳过）: ")
+    if not key:
+        return None
+    secret = hidden_input("QuantFair AccessSecret（回车跳过）: ")
+    return DownloadAccount(key, secret) if secret else None
+
+
+def load_accounts():
+    """只在启动 PythonLAB 时读取同目录的本地配置。ID 仅供自己辨认。"""
+    path = Path(__file__).with_name("accounts_v2.json")
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        settings = {"accounts": []}
+    except (OSError, ValueError):
+        raise ValueError("无法读取 accounts_v2.json，请检查文件权限、UTF-8 编码和 JSON 格式") from None
+    if not isinstance(settings, dict) or not isinstance(settings.get("accounts"), list):
+        raise ValueError("accounts_v2.json 需要 accounts 数组，请参考 accounts_v2.example.json")
+    accounts = []
+    seen = set()
+    for index, row in enumerate(settings["accounts"], 1):
+        if not isinstance(row, dict):
+            raise ValueError(f"accounts_v2.json 第 {index} 项应为账号对象")
+        key, secret = row.get("AccessKey"), row.get("AccessSecret")
+        if not isinstance(key, str) or not isinstance(secret, str):
+            raise ValueError(f"accounts_v2.json 第 {index} 项需要字符串 AccessKey 和 AccessSecret")
+        key, secret = key.strip(), secret.strip()
+        if not key and not secret:
+            continue
+        if not key or not secret:
+            raise ValueError(f"accounts_v2.json 第 {index} 项密钥未填完整")
+        if key not in seen:
+            accounts.append(DownloadAccount(key, secret))
+            seen.add(key)
+    if accounts:
+        return accounts
+
+    # 未配置多账号时，沿用原来的单账号启动方式。
+    key = os.getenv("QUANTFAIR_ACCESS_KEY", "").strip() or hidden_input("QuantFair AccessKey: ")
+    secret = os.getenv("QUANTFAIR_ACCESS_SECRET", "").strip()
+    if key and not secret:
+        secret = hidden_input("QuantFair AccessSecret: ")
+    if not key or not secret:
+        raise ValueError("PythonLAB 启动需要一组 QuantFair 回测密钥，请检查 accounts_v2.json 或环境变量")
+    return [DownloadAccount(key, secret)]
+
+
 def run_backtest(module):
     """接收策略模块，创建一次回测。初读时先看文件末尾如何传入 module。"""
     module.validate_protection()
@@ -1133,13 +1198,11 @@ def run_backtest(module):
         f"[止损预算] 单品种{CONFIG['product_risk']:.2%} 产业链{CONFIG['chain_risk']:.2%} "
         f"组合{CONFIG['portfolio_risk']:.2%} | 日亏暂停{CONFIG['daily_loss']:.2%} | 权益回撤仅供复盘"
     )
-    access_key = os.getenv("QUANTFAIR_ACCESS_KEY") or getpass("QuantFair AccessKey: ")
-    secret = os.getenv("QUANTFAIR_ACCESS_SECRET") or getpass("QuantFair AccessSecret: ")
-    if not access_key.strip() or not secret.strip():
-        raise ValueError("需要 QuantFair 回测密钥")
+    accounts = load_accounts()
+    print(f"[V2取数] 已配置 {len(accounts)} 个行情账号")
     config = Config(
-        access_key=access_key.strip(),
-        access_secret=secret.strip(),
+        access_key=accounts[0].access_key,
+        access_secret=accounts[0].access_secret,
         margin_rate=CONFIG["margin"],
         fee_rate=0.0,
         fee_extra=CONFIG["fee"] / 2,
@@ -1152,7 +1215,7 @@ def run_backtest(module):
     strategy.portfolio.report = BacktestReport()
     strategy.backtest_enabled = True
     # 这里的 strategy_cls 接收上面创建的实例。回放期间由引擎调用 on_start、on_tick 等。
-    with local_first(engine):
+    with local_first(engine, accounts, strategy.portfolio.report.download_warnings, prompt_account):
         engine.run(
             config=config,
             strategy_cls=strategy,

@@ -1,0 +1,14 @@
+{
+  "accounts": [
+    {
+      "ID": "主账号",
+      "AccessKey": "",
+      "AccessSecret": ""
+    },
+    {
+      "ID": "备用账号",
+      "AccessKey": "",
+      "AccessSecret": ""
+    }
+  ]
+}

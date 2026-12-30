@@ -27,6 +27,7 @@ pyStrategy/
 ├── configs_v2.py
 ├── fetch_data_v2.py
 ├── reports_v2.py
+├── accounts_v2.json         # 可选，仅 PythonLAB 读取
 └── self_strategy/
     └── V2.py
 ```
@@ -40,7 +41,7 @@ python -c "from self_strategy.V2 import V2, contracts; from pythongo.backtesting
 
 第一组应显示 `V2 8`，切换到第二组后应显示 `V2 6`。在 `configs_v2.py` 中切换两行 `ACTIVE_PRODUCTS` 的注释，每次只启用一行，保存后重新运行。导入失败时核对工作目录、文件扩展名、解释器位数和平台依赖。接口索引见 [PythonGO v2 本地参考](../../20261221_v1/docs/pythongo-v2.md)。
 
-**从旧版 V2 升级**时，同时替换根目录的 `configs_v2.py`、`reports_v2.py` 和 `self_strategy/V2.py`。本次未更改 `fetch_data_v2.py`。重启 PythonLAB 并从头回放，在 `[V2参数]` 核对「首价保护1.25 ATR」「长休市前5分钟逆向0.75 ATR降险」，在 `[止损预算]` 核对「单品种1.50%」「权益回撤仅供复盘」。历史 HTML 是独立快照，沿用生成时的规则。
+**从已部署的方案 B 升级取数模块**时，只替换虚拟机内 `pyStrategy` 根目录的 `fetch_data_v2.py` 和 `reports_v2.py`，按下文添加本地账号文件。保留已有的品种分组、Tick 缓存和账号配置。从更早的 V2 升级还要同步 `configs_v2.py` 和 `self_strategy/V2.py`。重启 PythonLAB 并从头回放，在 `[V2参数]` 核对「首价保护1.25 ATR」「长休市前5分钟逆向0.75 ATR降险」，在 `[止损预算]` 核对「单品种1.50%」「权益回撤仅供复盘」。历史 HTML 是独立快照，沿用生成时的规则。
 
 `validate_protection()` 在 PythonLAB 读取密钥前和策略 `on_start` 时检查保护参数。`stop_atr`、`first_price_atr`、`trail_atr`、`preclose_loss_atr` 须为有限正数，`trail_start_atr` 可为零。`preclose_minutes` 是 1–89 的整数，保证检查时刻落在下午已收分钟线上。不要将它与限制开加仓的 `Product.minutes_left` 混用。
 
@@ -62,11 +63,19 @@ python -c "from self_strategy.V2 import V2, contracts; from pythongo.backtesting
 
 ### PythonLAB 模拟回测
 
-此入口使用平台服务。先按[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)准备 [QuantFair 密钥](https://quantfair.quantdo.com.cn/user/dashboard)和[历史数据权限及额度](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)。回测无需启动客户端观察实例。密钥从进程环境变量 `QUANTFAIR_ACCESS_KEY`、`QUANTFAIR_ACCESS_SECRET` 读取，缺少时在终端用 `getpass` 隐藏输入。不要将它们写入源码、启动配置或日志。
+此入口使用平台服务。先按[官方回测教程](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/usage)准备 [QuantFair 密钥](https://quantfair.quantdo.com.cn/user/dashboard)和[历史数据权限及额度](https://infinitrader.quantdo.com.cn/pythongo_v2/backtesting/data)。回测无需启动客户端观察实例。
+
+1. **配置行情账号。** 将[空白示例](../accounts_v2.example.json)复制为 `accounts_v2.json`，在副本中填写自己的账号，再手动放入虚拟机的 `pyStrategy`，与 `reports_v2.py` 同级。已有本地副本时直接编辑，避免被空白示例覆盖。只在本地保存真实密钥，Git 忽略规则不加密文件。请限制文件访问权限，不把密钥写入示例、源码或日志。
+2. **调整顺序。** 按优先顺序在 `accounts` 数组中增删对象。`ID` 可省略，用来给自己做备注。每个账号的 `AccessKey`、`AccessSecret` 都是字符串。两栏均空则跳过，重复的 AccessKey 使用第一次填写的密钥。只填一栏、字段名有误或 JSON 无效时，启动会提示检查配置。用 UTF-8 保存，支持带 BOM 的文件。
+3. **启动。** 文件缺失或所有密钥栏均空时，沿用单账号方式，从进程环境变量 `QUANTFAIR_ACCESS_KEY`、`QUANTFAIR_ACCESS_SECRET` 读取，缺少的部分用 `getpass` 隐藏输入。配置里已有账号时不混用环境变量。初始账号用于 SDK 行情服务，和策略模拟资金账户相互独立。
+
+在虚拟机的 `pyStrategy` 中运行
 
 ```powershell
 python reports_v2.py
 ```
+
+某个缺口轮完全部账号仍失败时，终端会提示临时补充一组 AccessKey 和 AccessSecret。两项均隐藏输入，任一项直接回车即跳过。无法安全输入、补充账号重复或再次失败时，继续处理可用数据。**每次运行最多询问一次补充账号**。新账号只在本轮使用，程序不回写文件。之后的合约仍会尝试已有账号，某个品种没有额度不影响其他品种取数。
 
 仅做 PythonLAB 且四个源文件均以仓库原名放在 `pyStrategy` 下时，可运行 `python strategies_v2.py`。两端共用时采用上图布局，避免维护两份策略。
 
@@ -76,13 +85,14 @@ python reports_v2.py
 
 ## 3. 缓存、自然日与交易日
 
-`local_first(engine)` 在 `engine.run` 前临时装入派生的 `LocalEngine` 和 `DailyFrame`，在 `finally` 中还原两个类。作用范围是当前 Python 进程，不改 SDK 安装目录。避免在同一进程并发运行多个平台引擎。更新 SDK 后先检查 `handle_tick_file`、`set_instrument_data`、`save_zip_stream`、`load_ticks`、`Scheduler` 和结算回调是否兼容。
+`local_first` 在 `engine.run` 前临时装入派生的 `LocalEngine` 和 `DailyFrame`，在 `finally` 中还原两个类。构造引擎时临时接管 `MarketCenter`，构造结束立即还原。每个账号按需创建行情中心，切换时不重启策略、模拟账户或调度器。作用范围是当前 Python 进程，不改 SDK 安装目录。避免在同一进程并发运行多个平台引擎。更新 SDK 后先检查 `MarketCenter(key=..., sn=...)`、`handle_tick_file`、`set_instrument_data`、`save_zip_stream`、`load_ticks`、`Scheduler` 和结算回调是否兼容。
 
 1. **定位文件。** 以 `[V2缓存目录]` 为准。文件形如 `%APPDATA%\PythonGO\ticks\SHFE\2026\05\au2608_20260528.csv`。自然日决定文件位置，不能按周一到周五筛选，黄金周五夜盘可能延续到周六。
 2. **合并缺口。** 逐合约检查 `[REPLAY_FROM, END)`。本地非空文件直接登记，连续缺失自然日合成一段，查询含首日、不含结束日。全命中不请求远程 Tick 清单。仍可能需要 SDK 登录和查询合约信息。休市日和未挂牌日也可能形成查询段，远端不一定有文件。
-3. **补缺。** 仅下载缺失文件。清单请求遇到 `REQUEST_EXPIRED` 时只重试当前缺口一次。无下载地址、越界日期、日期重复、下载失败、空文件或解析失败会停止。先核对提示的合约和日期，备份并移走确认损坏的缓存，再按权限重跑。非空、能解析不保证盘中没有缺口。
-4. **逐日回放。** 订阅阶段只登记路径。每天用 SDK 解析已订阅合约，核对合约和自然日，按时间稳定排序。同一时刻保留订阅顺序和各文件行序。调度器与策略共用回放时间，当日列表在下一次加载前释放。
-5. **连续结算。** 结算按 `tick.trading_day` 变化触发，最后一个交易日再结算一次，午夜不重启指标、账户和调度器。交易日倒序、无效日期或没有可用 Tick 会报错。策略从 2026-05-18 预热，评估仅取 `20260622 ≤ 交易日 < 20261222`。若 12 月 21 日夜盘已经属于 12 月 22 日，只封前一交易日的末分钟，不以区间外价格重估。平台整体统计可能包含预热期和边界外交易日。
+3. **轮换补缺。** 从当前账号起按顺序轮一圈。清单签名过期时，同账号仅重查当前缺口一次。清单失败、额度不足、无下载地址或下载解压失败时，用下一账号重新申请未成功日期的清单。已成功的日期不再请求。下载先解压到同盘临时目录，确认目标 CSV 存在且非空后才移入缓存。下一段优先沿用当前账号。正常返回空清单时不为休市日额外换号。
+4. **记录缺口。** 全部尝试结束后，未补齐的合约、自然日区间和原因写入 `[V2缺口]` 和 HTML 顶部。已有文件和其他品种继续回放。若所有账号都无法取得某合约的必要信息，仅跳过该合约。缺少主力候选或交易日会改变选月、成交和风险统计，不能将部分行情结果当作完整组合结果。补齐后从头重跑即可复用已有缓存。
+5. **逐日回放。** 订阅阶段只登记路径。每天用 SDK 解析已订阅合约，核对合约和自然日，按时间稳定排序。同一时刻保留订阅顺序和各文件行序。调度器与策略共用回放时间，当日列表在下一次加载前释放。原有零字节缓存、解析失败或合约与日期不符仍会报错，需先备份并移走确认损坏的缓存。非空、能解析不保证盘中没有缺口。
+6. **连续结算。** 结算按 `tick.trading_day` 变化触发，最后一个交易日再结算一次，午夜不重启指标、账户和调度器。交易日倒序或无效会报错。全部没有可用 Tick 时跳过回放，评估期没有有效交易日时不生成报告。策略从 2026-05-18 预热，评估仅取 `20260622 ≤ 交易日 < 20261222`。若 12 月 21 日夜盘已经属于 12 月 22 日，只封前一交易日的末分钟，不以区间外价格重估。平台整体统计可能包含预热期和边界外交易日。
 
 ## 4. 一笔行情如何变成一笔成交
 
@@ -112,7 +122,7 @@ python reports_v2.py
 | 阶段 | 先看哪些行 | 排查重点 |
 | --- | --- | --- |
 | 启动 | `[V2参数]`、`[V2启动]`、`[仓位限制]`、`[止损预算]` | 本金、日期、候选月份、费率和预算。初始止损、首价保护、跟踪启动和跟踪距离依次为 2、1.25、2、2.5 ATR。收市前 5 分钟逆向 0.75 ATR 降险 |
-| 取数 | `[V2缓存]`、`[V2查询]`、`[V2重试]`、`[V2下载]`、`[V2逐日回放]` | 根目录、自然日命中数、缺口和回放进度 |
+| 取数 | `[V2取数]`、`[V2缓存]`、`[V2查询]`、`[V2重试]`、`[V2切换]`、`[V2下载]`、`[V2缺口]`、`[V2逐日回放]` | 行情账号序号、自然日命中数、未补齐区间和回放进度 |
 | 选月 | `[V2交易日]`、`[选品结果]`、`[合约信息]`、`[合约池状况]` | 昨收快照、期限和流动性。打开 `log_detail` 展开方向分、多空分、斜率、ATR、ADX 和 ER |
 | 准入 | `[首仓测算]`、`[交易信号]`、`[未报单]` | 首仓测算按期初本金空仓试算。实际信号还受当时权益、预占、盘口和暂停限制 |
 | 降险 | `[长休市前降险]` | 核对触发分钟、合约、方向、首价、首笔 ATR 和分钟收盘。实际报单和成交另看回报 |
@@ -150,7 +160,7 @@ ruff check strategies tests
 ruff format --check strategies tests
 ```
 
-后两条需要 Ruff。[test_v1.py](../../../tests/test_v1.py) 保留基线断言。[test_v2.py](../../../tests/test_v2.py) 用标准库构造 Tick、双向信号、委托成交回调、缓存和临时 Windows 文件布局。它验证状态变化及只读边界，不替代真实平台测试。
+后两条需要 Ruff。[test_v1.py](../../../tests/test_v1.py) 保留基线断言。[test_v2.py](../../../tests/test_v2.py) 用标准库构造 Tick、双向信号、委托成交回调、缓存和临时 Windows 文件布局。取数用例模拟积分不足、部分成功、轮换账号、临时补充或跳过、跨品种继续回放及日志和报告脱敏。它验证状态变化及只读边界，不替代真实平台测试。
 
 方案 B 的合成用例覆盖多空等号与差一跳、分笔实成基准、同笔越过两道门槛、波幅变化、跳空成交、按品种收线、已有退出任务、缺对手盘、部分成交与终态乱序。报告中的 `settings` 保存保护参数，逐笔成交和日终持仓分别保存 `first_protected`、`trailing` 和 `stop` 快照。
 

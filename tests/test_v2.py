@@ -118,18 +118,84 @@ class Simulation(f.V2):
         )
 
 
+class AccountTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = root / "accounts_v2.json"
+        self.enterContext(patch.object(reporting, "__file__", str(root / "reports_v2.py")))
+        self.prompt = self.enterContext(patch.object(reporting, "getpass"))
+        self.enterContext(
+            patch.dict(os.environ, QUANTFAIR_ACCESS_KEY="env-key", QUANTFAIR_ACCESS_SECRET="env-secret")
+        )
+
+    def test_local_accounts_in_order_and_no_identity_in_repr(self):
+        rows = [
+            {"ID": "本地备注", "AccessKey": " test-first ", "AccessSecret": " fake-first "},
+            {"AccessKey": "", "AccessSecret": ""},
+            {"AccessKey": "test-first", "AccessSecret": "duplicate"},
+            {"AccessKey": "test-second", "AccessSecret": "fake-second"},
+        ]
+        self.path.write_text(json.dumps({"accounts": rows}, ensure_ascii=False), encoding="utf-8-sig")
+        accounts = reporting.load_accounts()
+        self.assertEqual(
+            accounts,
+            [
+                fetch.DownloadAccount("test-first", "fake-first"),
+                fetch.DownloadAccount("test-second", "fake-second"),
+            ],
+        )
+        self.prompt.assert_not_called()
+        self.assertNotIn("test-first", repr(accounts))
+        self.assertNotIn("fake-first", repr(accounts))
+        self.assertNotIn("本地备注", repr(accounts))
+
+    def test_missing_file_and_example_keep_single_account_fallback(self):
+        expected = [fetch.DownloadAccount("env-key", "env-secret")]
+        self.assertEqual(reporting.load_accounts(), expected)
+        shutil.copy(Path(fetch.__file__).with_name("accounts_v2.example.json"), self.path)
+        self.assertEqual(reporting.load_accounts(), expected)
+        self.prompt.assert_not_called()
+        self.prompt.side_effect = [" interactive ", " fake "]
+        with patch.dict(os.environ, QUANTFAIR_ACCESS_KEY="", QUANTFAIR_ACCESS_SECRET=""):
+            self.assertEqual(reporting.load_accounts(), [fetch.DownloadAccount("interactive", "fake")])
+        self.assertEqual(self.prompt.call_count, 2)
+
+    def test_invalid_local_config_fails_without_echo_or_prompt(self):
+        for invalid in (
+            "bad-json-fake-secret",
+            '{"accounts": "fake-secret"}',
+            '{"accounts": ["fake-secret"]}',
+            '{"accounts": [{"AccessKey": "fake-secret", "AccessSecret": ""}]}',
+            '{"accounts": [{"AccessKey": 1, "AccessSecret": "fake-secret"}]}',
+        ):
+            self.path.write_text(invalid, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "accounts_v2.json") as caught:
+                reporting.load_accounts()
+            self.assertNotIn("fake-secret", str(caught.exception))
+        self.prompt.assert_not_called()
+
+    def test_optional_account_skips_blank_or_unavailable_hidden_input(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cases = (["  "], ["new", ""], [EOFError()], [OSError()], [reporting.GetPassWarning()])
+            for answers in cases:
+                self.prompt.reset_mock()
+                self.prompt.side_effect = answers
+                self.assertIsNone(reporting.prompt_account())
+                self.assertEqual(self.prompt.call_count, len(answers))
+
+
 class CacheTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.remote = Mock()
         self.market = fetch.LocalFirstMarket(self.remote, folder.name)
 
-    def cache(self, day, content="tick"):
-        folder = self.market.root / "SHFE" / day[:4] / day[4:6]
+    def cache(self, day, content="tick", root=None, code="ru2609"):
+        folder = (Path(root) / "ticks" if root else self.market.root) / "SHFE" / day[:4] / day[4:6]
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"ru2609_{day}.csv").write_text(content)
+        (folder / f"{code}_{day}.csv").write_text(content)
 
     def rows(self, start="2026-05-28", end="2026-05-31"):
         return list(self.market.get_tick_data("SHFE", "ru2609", start, end))
@@ -172,13 +238,13 @@ class CacheTests(unittest.TestCase):
         self.assertEqual([row["date"] for row in self.rows()], ["2026-05-29", "2026-05-30"])
         self.assertEqual(query.call_args_list[1], query.call_args_list[2])
 
-    def test_request_errors_stop(self):
+    def test_request_errors_warn_and_continue(self):
         for code, calls in (("REQUEST_EXPIRED", 2), ("NO_AVAILABLE_ORDER", 1)):
             query = self.remote.get_tick_data
             query.reset_mock()
             query.side_effect = Exception(json.dumps({"code": code}))
-            with self.assertRaisesRegex(Exception, code):
-                self.rows()
+            self.assertEqual(self.rows(), [])
+            self.assertIn(code, self.market.warnings[-1])
             self.assertEqual(query.call_count, calls)
 
     def test_expired_during_iteration_does_not_repeat_returned_dates(self):
@@ -201,8 +267,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(query.call_args.kwargs["start_date"], "2026-05-29")
         query.reset_mock()
         query.side_effect = [invalid, invalid]
-        with self.assertRaisesRegex(RuntimeError, "请求再次过期"):
-            self.rows()
+        self.assertEqual(self.rows(), [{"date": "2026-05-28"}])
+        self.assertIn("REQUEST_EXPIRED", self.market.warnings[-1])
         self.assertEqual(query.call_count, 2)
 
     def test_empty_cache_stops_before_request(self):
@@ -211,7 +277,7 @@ class CacheTests(unittest.TestCase):
             self.rows()
         self.remote.get_tick_data.assert_not_called()
 
-    def test_denied_stops_and_restores_engine(self):
+    def test_denied_warns_and_restores_engine(self):
         class Engine(EngineStub):
             def __init__(inner):
                 inner.market_center = self.remote
@@ -219,9 +285,10 @@ class CacheTests(unittest.TestCase):
 
         engine = SimpleNamespace(Engine=Engine, BacktestingFrame=object)
         self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}]
-        with self.assertRaisesRegex(RuntimeError, "NO_AVAILABLE_ORDER"), fetch.local_first(engine):
+        with fetch.local_first(engine):
             self.market = engine.Engine().market_center
-            self.rows()
+            self.assertEqual(self.rows(), [])
+            self.assertIn("NO_AVAILABLE_ORDER", self.market.warnings[-1])
         self.assertIs(engine.Engine, Engine)
 
     def test_daily_replay_releases_ticks_and_keeps_trading_day(self):
@@ -262,7 +329,11 @@ class CacheTests(unittest.TestCase):
             return [Tick(code, natural_day, 21), early]
 
         sdk = SimpleNamespace(
-            Engine=Engine, BacktestingFrame=object, load_ticks=Mock(side_effect=load), Scheduler=Mock()
+            Engine=Engine,
+            BacktestingFrame=object,
+            load_ticks=Mock(side_effect=load),
+            Scheduler=Mock(),
+            save_zip_stream=Mock(),
         )
         with fetch.local_first(sdk):
             frame = sdk.BacktestingFrame()
@@ -291,6 +362,7 @@ class CacheTests(unittest.TestCase):
                 ],
             )
             self.remote.get_tick_data.assert_not_called()
+            sdk.save_zip_stream.assert_not_called()
         self.assertIs(sdk.BacktestingFrame, object)
 
     def engine(self, load):
@@ -308,18 +380,345 @@ class CacheTests(unittest.TestCase):
             Engine=Engine, BacktestingFrame=object, load_ticks=load, save_zip_stream=Mock()
         )
 
+    def account_engine(self, *clients):
+        """仿照 PythonLAB 通过 MarketCenter(key=..., sn=...) 读取合约信息和 Tick 清单。"""
+        accounts = [
+            fetch.DownloadAccount(f"test-key-{i}", f"test-secret-{i}") for i in range(len(clients))
+        ]
+        sdk = self.engine(Mock())
+        sdk.Scheduler = Mock()
+        sdk.MarketCenter = Mock(side_effect=clients)
+
+        class Engine(sdk.Engine):
+            def __init__(inner):
+                super().__init__()
+                inner.instruments_data = {}
+                inner.market_center = sdk.MarketCenter(
+                    key=accounts[0].access_key, sn=accounts[0].access_secret
+                )
+
+            def set_instrument_data(inner, exchange, instrument_id):
+                result = inner.market_center.get_instrument_data(
+                    exchange=exchange, instrument_id=instrument_id
+                )
+                if result:
+                    inner.instruments_data[instrument_id] = result
+
+        sdk.Engine = Engine
+        return sdk, accounts
+
+    def test_credit_error_switches_once_and_reuses_successful_account(self):
+        backup, unused = Mock(), Mock()
+        sdk, accounts = self.account_engine(self.remote, backup, unused)
+        self.remote.get_tick_data.side_effect = RuntimeError(
+            "DATA_ALLOWED_TIMES_NOT_ENOUGH test-secret-0"
+        )
+        backup.get_tick_data.side_effect = [
+            [{"date": "2026-05-28", "url": "ru2609"}],
+            [{"date": "2026-05-28", "url": "au2612"}],
+        ]
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache(
+            "20260528", root=folder, code=url
+        )
+        factory = sdk.MarketCenter
+        warnings = []
+        prompt = Mock()
+        with fetch.local_first(sdk, accounts, warnings, prompt):
+            lab = sdk.Engine()
+            self.assertIs(sdk.MarketCenter, factory)
+            for code in ("ru2609", "au2612"):
+                lab.handle_tick_file("SHFE", code)
+            self.assertEqual(list(lab.play_ticks), ["ru2609", "au2612"])
+            self.assertEqual([entry[1] for entry in lab.files["2026-05-28"]], list(lab.play_ticks))
+        self.assertEqual(factory.call_count, 2)
+        factory.assert_called_with(key="test-key-1", sn="test-secret-1")
+        self.remote.get_tick_data.assert_called_once()
+        self.assertEqual(backup.get_tick_data.call_count, 2)
+        self.assertEqual(self.remote.get_tick_data.call_args, backup.get_tick_data.call_args_list[0])
+        self.assertEqual(sdk.save_zip_stream.call_count, 2)
+        prompt.assert_not_called()
+        self.assertNotIn("test-secret", self.output.getvalue())
+        self.assertFalse(warnings)
+
+    def test_optional_account_after_exhaustion_only_retries_missing_and_stays_in_memory(self):
+        backup, extra = Mock(), Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        sdk.MarketCenter.side_effect = [self.remote, backup, extra]
+        self.remote.get_tick_data.return_value = [
+            {"date": "2026-05-28", "url": "28"},
+            {"date": "2026-05-29", "hint": "DATA_ALLOWED_TIMES_NOT_ENOUGH"},
+        ]
+        backup.get_tick_data.side_effect = RuntimeError("NO_AVAILABLE_ORDER")
+        extra.get_tick_data.side_effect = [[{"date": "2026-05-29", "url": "29"}], []]
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("202605" + url, root=folder)
+        warnings = []
+        with (
+            patch.object(reporting, "getpass", side_effect=[" temp-key ", " temp-secret "]) as prompt,
+            fetch.local_first(sdk, accounts, warnings, reporting.prompt_account),
+        ):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertEqual(list(lab.files), ["2026-05-28", "2026-05-29"])
+            lab.handle_tick_file("SHFE", "au2612")
+        self.assertEqual(len(accounts), 2)
+        self.assertEqual(prompt.call_count, 2)
+        sdk.MarketCenter.assert_called_with(key="temp-key", sn="temp-secret")
+        first, second = extra.get_tick_data.call_args_list
+        self.assertEqual(first, backup.get_tick_data.call_args)
+        self.assertEqual(first.kwargs["start_date"], "2026-05-29")
+        self.assertEqual(first.kwargs["end_date"], "2026-05-30")
+        self.assertEqual(second.kwargs["instrument_id"], "au2612")
+        self.assertFalse(warnings)
+        self.assertNotIn("temp-key", self.output.getvalue())
+        self.assertNotIn("temp-secret", self.output.getvalue())
+
+    def test_blank_optional_account_asks_once_then_keeps_cached_files_and_warns_in_html(self):
+        self.cache("20260529")
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        for client in (self.remote, backup):
+            client.get_tick_data.side_effect = RuntimeError("DATA_ALLOWED_TIMES_NOT_ENOUGH signed-url")
+        root = self.market.root.parent
+        path = root / "accounts_v2.json"
+        rows = [
+            {"ID": "private-note", "AccessKey": item.access_key, "AccessSecret": item.access_secret}
+            for item in accounts
+        ]
+        original = json.dumps({"accounts": rows})
+        path.write_text(original, encoding="utf-8")
+
+        def replay(config, strategy_cls, **kwargs):
+            self.assertEqual(config.access_key, accounts[0].access_key)
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            lab.handle_tick_file("SHFE", "au2612")
+            self.assertEqual(list(lab.files), ["2026-05-29"])
+            strategy_cls.on_start()
+            strategy_cls.on_tick(tick(code="ru2609"))
+            strategy_cls.on_stop()
+
+        sdk.run = Mock(side_effect=replay)
+        modules = {
+            "pythongo.backtesting.engine": sdk,
+            "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
+        }
+        with (
+            patch.object(reporting, "__file__", str(root / "reports_v2.py")),
+            patch.object(reporting, "getpass", return_value="") as prompt,
+            patch.dict(sys.modules, modules),
+            patch.dict(os.environ, V2_OPEN_REPORT="0"),
+        ):
+            reporting.run_backtest(f)
+        sdk.run.assert_called_once()
+        prompt.assert_called_once()
+        self.assertEqual(self.remote.get_tick_data.call_count, 3)
+        self.assertEqual(backup.get_tick_data.call_count, 3)
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        (report,) = (root / "backtest_reports").glob("*.html")
+        html = report.read_text(encoding="utf-8")
+        self.assertIn("仅按可用数据回放", html)
+        self.assertIn("ru2609 2026-05-28", html)
+        self.assertIn("au2612 2026-05-28", html)
+        for private in ("test-key", "test-secret", "private-note", "signed-url"):
+            self.assertNotIn(private, self.output.getvalue() + html)
+
+    def test_duplicate_or_failed_temporary_account_does_not_loop(self):
+        for account, calls in (
+            (fetch.DownloadAccount("test-key-0", "duplicate"), 1),
+            (fetch.DownloadAccount("new", "invalid"), 2),
+        ):
+            sdk, accounts = self.account_engine(self.remote)
+            extra = Mock()
+            extra.get_tick_data.side_effect = RuntimeError("NO_AVAILABLE_ORDER")
+            sdk.MarketCenter.side_effect = [self.remote, extra]
+            self.remote.get_tick_data.side_effect = RuntimeError("NO_AVAILABLE_ORDER")
+            warnings, prompt = [], Mock(return_value=account)
+            with fetch.local_first(sdk, accounts, warnings, prompt):
+                lab = sdk.Engine()
+                lab.handle_tick_file("SHFE", "ru2609")
+                self.assertFalse(lab.files)
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(sdk.MarketCenter.call_count, calls)
+            prompt.assert_called_once()
+
+    def test_mid_list_credit_failure_keeps_success_and_only_retries_remaining_ranges(self):
+        def partial():
+            yield {"date": "2026-05-29", "url": "29"}
+            raise RuntimeError("DATA_ALLOWED_TIMES_NOT_ENOUGH")
+
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        self.remote.get_tick_data.return_value = partial()
+        backup.get_tick_data.side_effect = [
+            {"code": "NO_AVAILABLE_ORDER"},
+            [{"hint": "DATA_ALLOWED_TIMES_NOT_ENOUGH"}],
+        ]
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("202605" + url, root=folder)
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertEqual(list(lab.files), ["2026-05-29"])
+        self.assertEqual(backup.get_tick_data.call_count, 2)
+        self.assertIn("NO_AVAILABLE_ORDER", warnings[0])
+        self.assertIn("DATA_ALLOWED_TIMES_NOT_ENOUGH", warnings[1])
+        self.assertNotIn("2026-05-29 至", "".join(warnings))
+
+    def test_partial_download_only_retries_failed_dates_and_discards_partial_csv(self):
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        self.remote.get_tick_data.return_value = [
+            {"date": "2026-05-30", "hint": "DATA_ALLOWED_TIMES_NOT_ENOUGH"},
+            {"date": "2026-05-29", "url": "good"},
+            {"date": "2026-05-28", "url": "broken"},
+        ]
+        backup.get_tick_data.side_effect = [
+            [{"date": "2026-05-28", "url": "retry"}],
+            [{"date": "2026-05-30", "url": "last"}],
+        ]
+
+        def download(url, folder):
+            day = {"good": "29", "broken": "28", "retry": "28", "last": "30"}[url]
+            self.cache("202605" + day, url, root=folder)
+            if url == "broken":
+                raise OSError("test-secret-signed-url")
+
+        sdk.save_zip_stream.side_effect = download
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertEqual(list(lab.files), ["2026-05-28", "2026-05-29", "2026-05-30"])
+            saved = [p.read_text() for p in lab.play_ticks["ru2609"]]
+            self.assertEqual(saved, ["retry", "good", "last"])
+        self.assertEqual(
+            [
+                (c.kwargs["start_date"], c.kwargs["end_date"])
+                for c in backup.get_tick_data.call_args_list
+            ],
+            [("2026-05-28", "2026-05-29"), ("2026-05-30", "2026-05-31")],
+        )
+        self.assertFalse(warnings)
+        self.assertNotIn("test-secret", self.output.getvalue())
+        # 下一轮全命中，不再查询任何清单，也不初始化备用账号。
+        sdk, accounts = self.account_engine(Mock(), Mock())
+        with fetch.local_first(sdk, accounts):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertEqual(len(lab.files), 3)
+            lab.market_center.market.get_tick_data.assert_not_called()
+            sdk.save_zip_stream.assert_not_called()
+            sdk.MarketCenter.assert_called_once()
+
+    def test_exhaustion_preserves_cached_days_and_replays_next_product(self):
+        self.cache("20260529")
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        self.remote.get_tick_data.side_effect = [
+            [{"date": "2026-05-28", "url": "partial"}],
+            [{"date": "2026-05-30", "hint": "NO_AVAILABLE_ORDER"}],
+            [{"date": "2026-05-28", "url": "au2612"}],
+        ]
+        # 第一段备用账号漏列已失败的日期，第二段两个账号都明确失败。
+        backup.get_tick_data.side_effect = [[], RuntimeError("DATA_ALLOWED_TIMES_NOT_ENOUGH")]
+
+        def download(url, folder):
+            if url == "partial":
+                self.cache("20260528", "partial", root=folder)
+                raise ValueError("test-secret-url")
+            self.cache("20260528", root=folder, code=url)
+
+        def load(exchange, path, natural_day):
+            code = Path(path).name.split("_")[0]
+            return [
+                SimpleNamespace(
+                    datetime=datetime.fromisoformat(natural_day),
+                    trading_day=natural_day.replace("-", ""),
+                    instrument_id=code,
+                    copy=lambda: code,
+                )
+            ]
+
+        sdk.save_zip_stream.side_effect = download
+        sdk.load_ticks.side_effect = load
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            frame = sdk.BacktestingFrame()
+            frame.engine = sdk.Engine()
+            frame.strategy = Mock()
+            frame.record_daily_result, frame.finish = Mock(), Mock()
+            frame.backtesting_result = SimpleNamespace(trading_days=[])
+            for code in ("ru2609", "au2612"):
+                frame.engine.handle_tick_file("SHFE", code)
+            self.assertFalse((self.market.root / "SHFE/2026/05/ru2609_20260528.csv").exists())
+            asyncio.run(frame.tick())
+            events = [c.args[0] for c in frame.strategy.on_tick.call_args_list]
+            self.assertEqual(events, ["au2612", "ru2609"])
+            self.assertEqual(frame.backtesting_result.trading_days, ["20260528", "20260529"])
+            frame.finish.assert_called_once()
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("ru2609 2026-05-28", warnings[0])
+        self.assertIn("ru2609 2026-05-30", warnings[1])
+        self.assertEqual(self.remote.get_tick_data.call_count, 3)
+        self.assertEqual(backup.get_tick_data.call_count, 2)
+        self.assertNotIn("test-secret", self.output.getvalue() + str(warnings))
+
+    def test_constructor_and_contract_lookup_can_use_backups(self):
+        backup = Mock()
+        sdk, accounts = self.account_engine(RuntimeError("test-secret-0"), self.remote, backup)
+        self.remote.get_instrument_data.side_effect = RuntimeError("test-secret-1")
+        backup.get_tick_data.return_value = []
+        factory = sdk.MarketCenter
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            lab = sdk.Engine()
+            self.assertIs(sdk.MarketCenter, factory)
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertIn("ru2609", lab.instruments_data)
+            self.remote.get_tick_data.assert_not_called()
+            backup.get_tick_data.assert_called_once()
+        self.assertFalse(warnings)
+        self.assertNotIn("test-secret", self.output.getvalue())
+
+    def test_no_contract_info_skips_only_that_contract_and_no_ticks_skips_settlement(self):
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        self.remote.get_instrument_data.return_value = None
+        backup.get_instrument_data.side_effect = [RuntimeError("test-secret"), True]
+        backup.get_tick_data.return_value = []
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            frame = sdk.BacktestingFrame()
+            frame.engine = sdk.Engine()
+            frame.strategy = Mock()
+            frame.record_daily_result, frame.finish = Mock(), Mock()
+            for code in ("ru2609", "au2612"):
+                frame.engine.handle_tick_file("SHFE", code)
+            asyncio.run(frame.tick())
+            frame.record_daily_result.assert_not_called()
+            frame.finish.assert_not_called()
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("ru2609 无合约信息", warnings[0])
+        self.assertEqual(backup.get_tick_data.call_args.kwargs["instrument_id"], "au2612")
+        self.assertIn("跳过回放", self.output.getvalue())
+        self.assertNotIn("test-secret", self.output.getvalue())
+
     def test_download_only_missing_file_and_restore_after_bad_data(self):
         self.cache("20260528")
         self.cache("20260530")
         self.remote.get_tick_data.return_value = [{"date": "2026-05-29", "url": "mock"}]
         sdk = self.engine(Mock(return_value=[]))
         original = sdk.Engine
-        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("20260529")
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("20260529", root=folder)
         with self.assertRaisesRegex(ValueError, "ru2609_20260529"), fetch.local_first(sdk):
             lab = sdk.Engine()
             lab.handle_tick_file("SHFE", "ru2609")
             self.assertEqual(list(lab.files), ["2026-05-28", "2026-05-29", "2026-05-30"])
-            sdk.save_zip_stream.assert_called_once_with("mock", lab.config.cache_dir)
+            sdk.save_zip_stream.assert_called_once()
+            url, temp_dir = sdk.save_zip_stream.call_args.args
+            self.assertEqual(url, "mock")
+            self.assertEqual(Path(temp_dir).parent, lab.config.cache_dir)
+            self.assertFalse(Path(temp_dir).exists())
             sdk.load_ticks.assert_not_called()
             lab.daily_ticks("2026-05-29")
         self.assertIs(sdk.Engine, original)
@@ -339,16 +738,23 @@ class CacheTests(unittest.TestCase):
             ([{"url": "mock"}], "日期无效"),
         ):
             self.remote.get_tick_data.return_value = rows
-            with self.assertRaisesRegex(ValueError, reason):
-                self.rows()
+            self.assertEqual(self.rows(), [])
+            self.assertIn(reason, self.market.warnings[-1])
         self.remote.get_tick_data.return_value = [{"date": "2026-05-28", "url": "mock"}]
         sdk = self.engine(Mock())
-        with fetch.local_first(sdk), self.assertRaisesRegex(ValueError, "文件缺失或为空"):
-            sdk.Engine().handle_tick_file("SHFE", "ru2609")
+        warnings = []
+        with fetch.local_first(sdk, warnings=warnings):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertFalse(lab.files)
+            self.assertIn("文件缺失或为空", warnings[-1])
         sdk.save_zip_stream.side_effect = Exception("不可回显下载地址")
-        with fetch.local_first(sdk), self.assertRaisesRegex(RuntimeError, "下载或解压失败") as caught:
-            sdk.Engine().handle_tick_file("SHFE", "ru2609")
-        self.assertNotIn("不可回显", str(caught.exception))
+        with fetch.local_first(sdk, warnings=warnings):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+            self.assertFalse(lab.files)
+            self.assertIn("下载或解压失败", warnings[-1])
+        self.assertNotIn("不可回显", self.output.getvalue() + str(warnings))
 
     def test_invalid_or_reversed_trading_day_restores_engine(self):
         self.cache("20260528")
@@ -1043,6 +1449,8 @@ class StrategyTests(unittest.TestCase):
             "pythongo.backtesting.models": SimpleNamespace(Config=SimpleNamespace),
         }
         with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(reporting, "__file__", str(Path(folder) / "reports_v2.py")),
             patch.dict(sys.modules, modules),
             patch.dict(os.environ, QUANTFAIR_ACCESS_KEY="test", QUANTFAIR_ACCESS_SECRET="example"),
         ):

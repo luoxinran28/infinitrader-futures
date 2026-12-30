@@ -63,18 +63,21 @@ python tests/replay_v2.py --three --workers 3 --save
 | [strategies_v2.py](strategies/20261229_v2/strategies_v2.py) | `pyStrategy/self_strategy/V2.py` | 同名策略类 V2，两个入口共用 |
 | [fetch_data_v2.py](strategies/20261229_v2/fetch_data_v2.py) | `pyStrategy/fetch_data_v2.py` | PythonLAB 缓存、补缺和逐日回放 |
 | [reports_v2.py](strategies/20261229_v2/reports_v2.py) | `pyStrategy/reports_v2.py` | PythonLAB 启动、统计及离线 HTML |
+| [accounts_v2.example.json](strategies/20261229_v2/accounts_v2.example.json) | `pyStrategy/accounts_v2.json` | 可选的本地行情账号配置，复制后改名并填写 |
 
-从旧 V2 升级时，同步替换 `configs_v2.py`、`self_strategy/V2.py` 和 `reports_v2.py`，本次取数模块未改。重启 PythonLAB 后从头回放，在 `[V2参数]` 核对「首价保护1.25 ATR」「长休市前5分钟逆向0.75 ATR降险」，在 `[止损预算]` 核对「单品种1.50%」「权益回撤仅供复盘」。旧 HTML 保留生成时的规则和成交记录。
+已部署方案 B 的虚拟机只需同步替换 `fetch_data_v2.py` 和 `reports_v2.py`，将自行填写的 `accounts_v2.json` 放在这两个文件旁边。更早的 V2 还需同步配置和策略。保留自己选用的品种分组和本地账号文件，重启 PythonLAB 后从头回放。
 
 **PythonGO 只读观察**只需前两份文件。加载 V2，使用仍在交易的实际月份，核对 `[V2只读]`。无需运行报告脚本。
 
-**PythonLAB 历史模拟**使用四份文件。确认 [QuantFair](https://quantfair.quantdo.com.cn/user/dashboard) 密钥、数据权限和额度后，在 `pyStrategy` 运行下列命令。它会使用平台服务登录、查合约信息及补行情缺口，纯离线验收请用上面的本地脚本。
+**PythonLAB 历史模拟**使用四个 Python 文件。确认 [QuantFair](https://quantfair.quantdo.com.cn/user/dashboard) 密钥、数据权限和额度后，在 `pyStrategy` 运行下列命令。它会使用平台服务登录、查合约信息及补行情缺口，纯离线验收请用上面的本地脚本。
 
 ```powershell
 python reports_v2.py
 ```
 
-密钥通过进程环境变量 `QUANTFAIR_ACCESS_KEY`、`QUANTFAIR_ACCESS_SECRET` 或终端隐藏输入提供。查看 `[V2参数]`、`[V2缓存]`、`[V2逐日回放]`、`[V2警告]` 和 `[V2汇总]`。报告保存在 `pyStrategy/backtest_reports/`。设置 `$env:V2_OPEN_REPORT = '0'` 可关闭自动打开。
+多账号按 `accounts_v2.json` 的 `accounts` 数组顺序填写 `AccessKey` 和 `AccessSecret`，`ID` 仅供辨认。仓库已忽略本地账号文件，示例始终留空。文件不存在或所有密钥栏均为空时，沿用 `QUANTFAIR_ACCESS_KEY`、`QUANTFAIR_ACCESS_SECRET` 或终端隐藏输入。[部署说明](strategies/20261229_v2/docs/code_guide_v2.md#pythonlab-模拟回测)列出了配置和切换规则。
+
+优先复用本地 Tick。某段补缺失败会轮换账号，只重试尚未补齐的日期。轮完仍有缺口时可临时输入一组密钥，**直接回车即跳过，本轮不再询问**。回放继续使用可用行情，查看 `[V2缺口]` 和报告顶部的提示。报告保存在 `pyStrategy/backtest_reports/`。设置 `$env:V2_OPEN_REPORT = '0'` 可关闭自动打开。
 
 ## 版本与参考
 

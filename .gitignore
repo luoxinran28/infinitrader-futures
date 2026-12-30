@@ -6,6 +6,7 @@ __pycache__/
 .coverage
 .DS_Store
 .env*
+accounts_v2.json*
 *.log
 *.csv
 *.parquet
