@@ -522,7 +522,7 @@ def main():
     parser.add_argument("--ticks", type=Path, default=ROOT / "ticks")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--three", action="store_true", help="仅验收 au、ru、jd")
-    group.add_argument("--four", action="store_true", help="验收全部四品种，忽略当前分组")
+    group.add_argument("--four", action="store_true", help="仅验收 au、ru、jd、p，忽略当前分组")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--v2-only", dest="compare", action="store_false", help="只跑 V2 方案 B 常规撮合（默认）"
@@ -546,8 +546,10 @@ def main():
     with patch.object(sys, "path", [str(V2), *sys.path]):
         config = importlib.import_module("configs_v2")
         reports = importlib.import_module("reports_v2")
-    products = tuple(config.ALL_PRODUCTS if args.four else config.PRODUCTS)
-    if args.three:
+    products = tuple(config.PRODUCTS)
+    if args.four:
+        products = ("au", "ru", "jd", "p")
+    elif args.three:
         products = ("au", "ru", "jd")
     print("仅使用本地 Tick，验证品种", "、".join(products), flush=True)
     mode_name = "三种方案常规及压力撮合" if args.compare else "V2方案B 常规撮合"

@@ -147,7 +147,7 @@ def verify(blob, expected):
     if re.search(
         r"事件明细|信号|策略|交易明细|成交|买卖|转向|风控|方向分|首仓|首价|加仓|开仓|盘口|排序分|保护价|阈值|"
         r"预算|止损|手数|保证金|分钟|委托|参数|触发|退出原因|主力|预热|method|ATR\b|ADX\b|report-data|"
-        r"settings|<script|\.html|/Users/|[a-z]:\\|https?://|(?:au|ru|jd|p)\d{4}",
+        r"settings|<script|\.html|/Users/|[a-z]:\\|https?://|(?:au|ag|ru|jd|p)\d{4}",
         compact(text),
         re.IGNORECASE,
     ):

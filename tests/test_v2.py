@@ -62,6 +62,7 @@ with patch.object(config, "PRODUCTS", config.ALL_PRODUCTS):
 T = datetime(2026, 7, 1, 10)
 M = timedelta(minutes=1)
 CODE = "p2609"
+FOUR_PRODUCTS = ("au", "ru", "jd", "p")
 
 
 def tick(stamp=T, price=1000, code=CODE, day=None, volume=10000, oi=20000, **fields):
@@ -140,7 +141,7 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(
             accounts,
             [
-                fetch.DownloadAccount("test-first", "fake-first"),
+                fetch.DownloadAccount("test-first", "fake-first", "本地备注"),
                 fetch.DownloadAccount("test-second", "fake-second"),
             ],
         )
@@ -148,6 +149,23 @@ class AccountTests(unittest.TestCase):
         self.assertNotIn("test-first", repr(accounts))
         self.assertNotIn("fake-first", repr(accounts))
         self.assertNotIn("本地备注", repr(accounts))
+
+    def test_account_log_uses_id_suffix_or_one_based_index(self):
+        ids = ["  主账号0012 ", "短号", "四个字符", "  ", None, 123456, 0]
+        rows = [
+            {"ID": value, "AccessKey": f"key-{i}", "AccessSecret": "secret"}
+            for i, value in enumerate(ids)
+        ]
+        rows.append({"AccessKey": "no-id", "AccessSecret": "secret"})
+        self.path.write_text(json.dumps({"accounts": rows}), encoding="utf-8")
+        market = fetch.LocalFirstMarket(None, self.path.parent, reporting.load_accounts(), Mock())
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            labels = list(market.use_accounts())
+        self.assertEqual(
+            labels, ["0012", "短号", "四个字符", "Index: 4", "Index: 5", "3456", "0", "Index: 8"]
+        )
+        self.assertNotIn("主账号", output.getvalue())
+        self.assertNotIn("secret", output.getvalue())
 
     def test_missing_file_and_example_keep_single_account_fallback(self):
         expected = [fetch.DownloadAccount("env-key", "env-secret")]
@@ -407,6 +425,24 @@ class CacheTests(unittest.TestCase):
         sdk.Engine = Engine
         return sdk, accounts
 
+    def test_account_labels_in_initialization_switch_instrument_and_query_logs(self):
+        backup = Mock()
+        sdk, accounts = self.account_engine(RuntimeError(), self.remote, backup)
+        self.remote.get_instrument_data.return_value = None
+        backup.get_tick_data.return_value = []
+        accounts = [
+            fetch.DownloadAccount(item.access_key, item.access_secret, suffix)
+            for item, suffix in zip(accounts, ("1234", "备用", ""))
+        ]
+        with fetch.local_first(sdk, accounts):
+            sdk.Engine().handle_tick_file("SHFE", "ru2609")
+        log = self.output.getvalue()
+        self.assertIn("行情账号 1234 初始化失败", log)
+        self.assertIn("使用行情账号 备用", log)
+        self.assertIn("行情账号 备用 ru2609 合约信息失败", log)
+        self.assertIn("使用行情账号 Index: 3", log)
+        self.assertIn("[V2查询] 行情账号 Index: 3 ru2609", log)
+
     def test_credit_error_switches_once_and_reuses_successful_account(self):
         backup, unused = Mock(), Mock()
         sdk, accounts = self.account_engine(self.remote, backup, unused)
@@ -519,6 +555,8 @@ class CacheTests(unittest.TestCase):
         self.assertIn("仅按可用数据回放", html)
         self.assertIn("ru2609 2026-05-28", html)
         self.assertIn("au2612 2026-05-28", html)
+        self.assertIn("[V2查询] 行情账号 note ru2609", self.output.getvalue())
+        self.assertNotIn("行情账号 note", html)
         for private in ("test-key", "test-secret", "private-note", "signed-url"):
             self.assertNotIn(private, self.output.getvalue() + html)
 
@@ -540,6 +578,185 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(len(warnings), 1)
             self.assertEqual(sdk.MarketCenter.call_count, calls)
             prompt.assert_called_once()
+
+    def test_ag2612_resume_with_sixth_account_despite_process_cached_login(self):
+        # 模拟 SDK 在同一进程内锁定第一次登录。只让 5583 能补 17 日之后的缺口。
+        ids = ("7104", "1611", "6276", "2800", "8611", "5583", "7472", "1729", "1506", "1521")
+        root = self.market.root.parent
+        rows = [
+            {"ID": "模拟-" + tail, "AccessKey": f"fake-key-{i}", "AccessSecret": f"fake-sn-{i}"}
+            for i, tail in enumerate(ids)
+        ]
+        (root / "accounts_v2.json").write_text(json.dumps({"accounts": rows}), encoding="utf-8")
+        with patch.object(reporting, "__file__", str(root / "reports_v2.py")):
+            accounts = reporting.load_accounts()
+        # 在临时目录提供可由独立 Python 进程导入的假 SDK，核对密钥对和实际请求身份。
+        module = "fake_shfe_market"
+        (root / f"{module}.py").write_text(
+            """
+from pathlib import Path
+
+first_login = None
+
+class MarketCenter:
+    def __init__(self, key, sn):
+        global first_login
+        index = int(key.removeprefix("fake-key-"))
+        if sn != f"fake-sn-{index}":
+            raise ValueError("mismatched pair")
+        if first_login is None:
+            first_login = index
+        self.index = first_login
+
+    def get_instrument_data(self, **kwargs):
+        return True
+
+    def get_tick_data(self, exchange, instrument_id, start_date, end_date):
+        with Path(__file__).with_suffix(".log").open("a") as out:
+            print(self.index, instrument_id, start_date, end_date, file=out)
+        result = []
+        for day in (15, 16, 17, 18, 22, 23):
+            stamp = f"2026-06-{day}"
+            if start_date <= stamp < end_date:
+                row = {"date": stamp}
+                if self.index == 5 or (self.index == 0 and day <= 16):
+                    row["url"] = f"fake-signed/{self.index}/{day}"
+                else:
+                    row["hint"] = "NO_AVAILABLE_ORDER"
+                result.append(row)
+        return result
+""",
+            encoding="utf-8",
+        )
+        self.enterContext(patch.object(sys, "path", [str(root), *sys.path]))
+        sdk = importlib.import_module(module)
+        self.addCleanup(sys.modules.pop, module, None)
+
+        class Engine(self.engine(Mock()).Engine):
+            def __init__(inner):
+                super().__init__()
+                inner.market_center = sdk.MarketCenter(key="fake-key-0", sn="fake-sn-0")
+
+            def set_instrument_data(inner, exchange, instrument_id):
+                inner.market_center.get_instrument_data(exchange=exchange, instrument_id=instrument_id)
+
+        sdk.Engine = Engine
+        sdk.BacktestingFrame = object
+
+        def download(url, folder):
+            _, index, day = url.split("/")
+            self.cache("202606" + day, ids[int(index)], root=folder, code="ag2612")
+
+        sdk.save_zip_stream = download
+        warnings, prompt = [], Mock(return_value=None)
+        self.cache("20260614", "old", code="ag2612")
+        with fetch.local_first(sdk, accounts, warnings, prompt):
+            lab = sdk.Engine()
+            lab.tick_start_date, lab.tick_end_date = "2026-06-14", "2026-12-22"
+            lab.handle_tick_file("SHFE", "ag2612")
+        trace = (root / f"{module}.log").read_text().splitlines()
+        self.assertEqual(
+            trace,
+            [
+                "0 ag2612 2026-06-15 2026-12-22",
+                *(f"{i} ag2612 2026-06-17 2026-06-19" for i in range(1, 6)),
+                "5 ag2612 2026-06-22 2026-06-24",
+            ],
+        )
+        self.assertEqual(
+            [p.read_text() for p in lab.play_ticks["ag2612"]],
+            ["old", "7104", "7104", "5583", "5583", "5583", "5583"],
+        )
+        self.assertFalse(warnings)
+        prompt.assert_not_called()
+        log = self.output.getvalue()
+        self.assertIn("[V2会话] 行情账号 5583 独立取数进程", log)
+        self.assertEqual(log.count("[V2落盘] 行情账号 5583 ag2612"), 4)
+        self.assertNotIn("行情账号 7472", log)
+        for private in ("fake-key", "fake-sn", "fake-signed", "模拟-"):
+            self.assertNotIn(private, log)
+
+    def test_denied_first_span_does_not_exhaust_backups_for_later_days(self):
+        backup, last = Mock(), Mock()
+        sdk, accounts = self.account_engine(self.remote, backup, last)
+        denied = {"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}
+        self.remote.get_tick_data.return_value = [
+            denied,
+            {"date": "2026-05-30", "hint": "NO_AVAILABLE_ORDER"},
+        ]
+        backup.get_tick_data.side_effect = [[denied], [{"date": "2026-05-30", "url": "ok"}]]
+        last.get_tick_data.side_effect = [
+            [denied],
+            [{"date": "2026-05-30", "hint": "NO_AVAILABLE_ORDER"}],
+        ]
+        sdk.save_zip_stream.side_effect = lambda url, folder: self.cache("20260530", root=folder)
+        warnings = []
+        prompt = Mock(side_effect=lambda: self.assertEqual(backup.get_tick_data.call_count, 2))
+        with fetch.local_first(sdk, accounts, warnings, prompt):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+        prompt.assert_called_once()
+        self.assertEqual(list(lab.files), ["2026-05-30"])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("2026-05-28 至 2026-05-29", warnings[0])
+        self.assertEqual(backup.get_tick_data.call_count, 2)
+
+    def test_switch_twice_on_interrupted_listing_then_partial_download(self):
+        advanced_after_denial = Mock()
+
+        def stream():
+            yield {"date": "2026-05-28", "url": "first-28"}
+            yield {"date": "2026-05-29", "code": "NO_AVAILABLE_ORDER"}
+            advanced_after_denial()
+
+        backup, last = Mock(), Mock()
+        sdk, accounts = self.account_engine(self.remote, backup, last)
+        self.remote.get_tick_data.return_value = stream()
+        backup.get_tick_data.return_value = [
+            {"date": "2026-05-29", "url": "second-29"},
+            {"date": "2026-05-30", "url": "partial-30"},
+        ]
+        last.get_tick_data.return_value = [{"date": "2026-05-30", "url": "third-30"}]
+
+        def download(url, folder):
+            self.cache("202605" + url[-2:], url, root=folder)
+            if url == "partial-30":
+                raise RuntimeError("DATA_ALLOWED_TIMES_NOT_ENOUGH private-url")
+
+        sdk.save_zip_stream.side_effect = download
+        warnings, prompt = [], Mock()
+        with fetch.local_first(sdk, accounts, warnings, prompt):
+            lab = sdk.Engine()
+            lab.handle_tick_file("SHFE", "ru2609")
+        for client, day in ((self.remote, "28"), (backup, "29"), (last, "30")):
+            client.get_tick_data.assert_called_once_with(
+                exchange="SHFE",
+                instrument_id="ru2609",
+                start_date="2026-05-" + day,
+                end_date="2026-05-31",
+            )
+        self.assertEqual(
+            [p.read_text() for p in lab.play_ticks["ru2609"]],
+            ["first-28", "second-29", "third-30"],
+        )
+        advanced_after_denial.assert_not_called()
+        prompt.assert_not_called()
+        self.assertFalse(warnings)
+        self.assertNotIn("private-url", self.output.getvalue())
+
+    def test_latest_query_error_replaces_previous_accounts_denial(self):
+        backup = Mock()
+        sdk, accounts = self.account_engine(self.remote, backup)
+        self.remote.get_tick_data.return_value = [
+            {"date": "2026-05-28", "hint": "NO_AVAILABLE_ORDER"}
+        ]
+        backup.get_tick_data.side_effect = RuntimeError("DATA_ALLOWED_TIMES_NOT_ENOUGH")
+        warnings = []
+        with fetch.local_first(sdk, accounts, warnings):
+            sdk.Engine().handle_tick_file("SHFE", "ru2609")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("DATA_ALLOWED_TIMES_NOT_ENOUGH", warnings[0])
+        self.assertNotIn("NO_AVAILABLE_ORDER", warnings[0])
 
     def test_mid_list_credit_failure_keeps_success_and_only_retries_remaining_ranges(self):
         def partial():
@@ -897,7 +1114,7 @@ class ReplayTests(unittest.TestCase):
             self.cache("p" + month, "20260622")
         for args, products in (
             ((), list(config.ACTIVE_PRODUCTS)),
-            (("--four",), list(f.PRODUCTS)),
+            (("--four",), list(FOUR_PRODUCTS)),
             (("--three",), ["au", "ru", "jd"]),
         ):
             result = self.replay(*args)
@@ -920,6 +1137,8 @@ class ReplayTests(unittest.TestCase):
         days = [first + timedelta(days=i) for i in range(32)]
         minutes = (*range(75), *range(90, 150), *range(270, 360))
         for code, product in f.contracts().items():
+            if product not in FOUR_PRODUCTS:
+                continue
             settings = f.PRODUCTS[product]
             leader = code == product + settings.months[0]
             direction = 1 if product in ("au", "p") else -1
@@ -948,7 +1167,7 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual((row["交易日"], row["有效主力小时"], row["方向切换"]), (4, 48, 8))
             self.assertEqual((row["首仓"], row["持仓"]), (4, []))
             self.assertEqual(row["首笔"][:4], ["2026-06-22 09:22:00", "au2608", "多", 4])
-            self.assertTrue(all(row["分品种"][p] for p in f.PRODUCTS))
+            self.assertTrue(all(row["分品种"][p] for p in FOUR_PRODUCTS))
             self.assertEqual(sum(row["分品种"].values()), row["期末权益"] - 3_000_000)
         self.assertEqual((normal["首笔"][-1], stress["首笔"][-1]), (848.24, 848.26))
         self.assertEqual((normal["费用"], stress["费用"]), (484, 328))
@@ -978,7 +1197,7 @@ class StrategyTests(unittest.TestCase):
         )
         self.assertEqual(f.VERSION, "V2")
         self.assertIs(f.CONFIG, reporting.CONFIG)
-        self.assertEqual(list(f.PRODUCTS), ["au", "ru", "jd", "p"])
+        self.assertEqual(list(f.PRODUCTS), ["au", "ag", "ru", "jd", "p"])
         self.assertEqual(
             list(f.contracts()),
             [
@@ -987,6 +1206,15 @@ class StrategyTests(unittest.TestCase):
                 "au2612",
                 "au2702",
                 "au2704",
+                "ag2608",
+                "ag2609",
+                "ag2610",
+                "ag2611",
+                "ag2612",
+                "ag2701",
+                "ag2702",
+                "ag2703",
+                "ag2704",
                 "ru2609",
                 "ru2701",
                 "ru2705",
@@ -1524,7 +1752,7 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(calls["initial_capital"], 3_000_000)
         self.assertEqual((calls["start_date"], calls["end_date"]), (reporting.REPLAY_FROM, f.END))
         params = calls["strategy_params"]
-        self.assertEqual(params.exchange.split(";"), ["SHFE"] * 8 + ["DCE"] * 6)
+        self.assertEqual(params.exchange.split(";"), ["SHFE"] * 17 + ["DCE"] * 6)
         self.assertEqual(params.instrument_id.split(";"), list(f.contracts()))
 
     def test_midnight_client_hours_and_night_ends(self):
@@ -1941,8 +2169,8 @@ class StrategyTests(unittest.TestCase):
             parameters = f.CONFIG.copy()
             reporting.run_backtest(f)
             self.assertEqual(f.CONFIG, parameters)
-            (report,) = (Path(folder) / "backtest_reports").glob("V2_au_ru_jd_p_*.html")
-            self.assertRegex(report.name, r"^V2_au_ru_jd_p_\d{8}_\d{6}_\d{6}\.html$")
+            (report,) = (Path(folder) / "backtest_reports").glob("V2_au_ag_ru_jd_p_*.html")
+            self.assertRegex(report.name, r"^V2_au_ag_ru_jd_p_\d{8}_\d{6}_\d{6}\.html$")
             browser.assert_called_once_with(report.resolve().as_uri())
             html = report.read_text(encoding="utf-8")
             self.assertNotIn("fake_key", html)

@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import mean, stdev
 
 # 只允许预先核对过的品种名，原文件中的任意自由文本均不进入标题或 PDF。
-PRODUCTS = {"au": "黄金", "ru": "天然橡胶", "jd": "鸡蛋", "p": "棕榈油"}
+PRODUCTS = {"au": "黄金", "ag": "白银", "ru": "天然橡胶", "jd": "鸡蛋", "p": "棕榈油"}
 OPEN_WARNING = "期末仍有持仓或在途委托。权益按最后可见价格计算，胜率仅统计完整交易。"
 
 

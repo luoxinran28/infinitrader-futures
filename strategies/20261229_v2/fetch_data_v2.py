@@ -1,8 +1,14 @@
 """PythonLAB 历史 Tick 缓存和逐日回放。只有报告入口运行回测时才使用。"""
 
-from contextlib import contextmanager
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import date, timedelta
+from functools import lru_cache
+from importlib import import_module
+from multiprocessing import get_context
+from os import devnull, getpid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,6 +17,7 @@ from tempfile import TemporaryDirectory
 class DownloadAccount:
     access_key: str
     access_secret: str
+    id_suffix: str = ""
 
 
 def error_code(message):
@@ -34,6 +41,119 @@ def date_ranges(days):
         yield start, end
 
 
+def query_ticks(market, exchange, instrument_id, left, right):
+    """SDK 可能在迭代中报错，也可能在日期条目的 hint 里返回错误。"""
+    for attempt in range(2):
+        rows = []
+        error = None
+        try:
+            result = market.get_tick_data(
+                exchange=exchange,
+                instrument_id=instrument_id,
+                start_date=left.isoformat(),
+                end_date=right.isoformat(),
+            )
+            # 迭代中途额度用完时，保留此前已返回的日期。
+            if isinstance(result, dict) and "date" in result:
+                rows.append(result)
+            elif isinstance(result, dict):
+                error = error_code(result)
+            elif isinstance(result, (list, tuple)):
+                rows.extend(result)
+            else:
+                # 按需生成的清单中途被拒时，剩余日期留给下一账号重新查询。
+                for row in result:
+                    rows.append(row)
+                    if not isinstance(row, dict) or row.get("url"):
+                        continue
+                    code = error_code(row)
+                    if code in ("NO_AVAILABLE_ORDER", "DATA_ALLOWED_TIMES_NOT_ENOUGH"):
+                        error = code
+                        break
+        except Exception as exc:  # SDK 没有专用的权限和签名异常类型
+            error = error_code(exc)
+        expired = error == "REQUEST_EXPIRED" or any(
+            isinstance(row, dict)
+            and not row.get("url")
+            and error_code(row.get("hint") or row.get("code")) == "REQUEST_EXPIRED"
+            for row in rows
+        )
+        if attempt or not expired:
+            break
+        print(f"[V2重试] {instrument_id} {left} 至 {right} 请求过期，重新查询")
+    received = {}
+    for row in rows:
+        if isinstance(row, dict) and not row.get("date") and (row.get("hint") or row.get("code")):
+            error = error_code(row.get("hint") or row.get("code"))
+            continue
+        try:
+            day = date.fromisoformat(row["date"])
+        except (KeyError, TypeError, ValueError):
+            return {}, "Tick 清单日期无效"
+        if not left <= day < right:
+            return {}, "Tick 返回日期超出请求区间"
+        if day in received:
+            return {}, "Tick 清单日期重复"
+        received[day] = dict(row, date=day.isoformat())
+    return received, error
+
+
+@lru_cache(maxsize=1)
+def _worker_market(module, account):
+    """只在子进程内调用。一个进程只用一组密钥，按需初始化一次。"""
+    factory = import_module(module).MarketCenter
+    return factory(key=account.access_key, sn=account.access_secret)
+
+
+def _worker_query(module, account, exchange, instrument_id, start, end):
+    # 密钥通过进程管道传入，不放到命令行。SDK 原始输出和异常可能包含签名。
+    with open(devnull, "w", encoding="utf-8") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        try:
+            client = _worker_market(module, account)
+            rows, error = query_ticks(client, exchange, instrument_id, start, end)
+            # 只传回下载必需的字段，不传 SDK 实例、响应对象或原始异常。
+            result = {
+                day: {
+                    "date": row["date"],
+                    "url": row.get("url"),
+                    "hint": error_code(row.get("hint") or row.get("code")),
+                }
+                for day, row in rows.items()
+            }
+            return getpid(), result, error
+        except Exception as exc:
+            return getpid(), {}, "行情中心初始化失败 " + error_code(exc)
+
+
+class TickSession:
+    """备用账号独立查询签名清单，避免沿用主进程的首次登录。只保留一个取数进程。"""
+
+    def __init__(self, module):
+        self.module = module
+        self.pool = self.account = None
+
+    def close(self):
+        if self.pool is not None:
+            self.pool.shutdown()
+            self.pool = self.account = None
+
+    def query(self, account, label, exchange, instrument_id, start, end):
+        try:
+            if self.account != account:
+                self.close()
+                self.pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
+                self.account = account
+            task = self.pool.submit(
+                _worker_query, self.module, account, exchange, instrument_id, start, end
+            )
+            pid, rows, error = task.result()
+        except Exception as exc:
+            self.close()
+            return {}, f"独立取数进程失败 {type(exc).__name__}"
+        print(f"[V2会话] 行情账号 {label} 独立取数进程 {pid}")
+        return rows, error
+
+
 class LocalFirstMarket:
     """多个行情账号共享一份本地缓存，只为缺口切换行情中心。"""
 
@@ -44,6 +164,7 @@ class LocalFirstMarket:
         self.factory = factory
         self.index = 0
         self.clients = {0: market} if market is not None else {}
+        self.tick_session = None
         self.warnings = warnings if warnings is not None else []
         self.prompt = prompt
 
@@ -70,20 +191,35 @@ class LocalFirstMarket:
         self.accounts.append(account)
         yield len(self.accounts) - 1
 
-    def use_accounts(self):
+    def isolated_ticks(self, index):
+        # 首次使用首账号时沿用主进程。换过账号后，即使轮回首账号也隔离查询。
+        return self.tick_session is not None and (index != 0 or self.tick_session.account is not None)
+
+    def use_accounts(self, tried=None):
         for index in self.account_order():
-            if index not in self.clients:
-                account = self.accounts[index]
-                try:
-                    self.clients[index] = self.factory(key=account.access_key, sn=account.access_secret)
-                except Exception as exc:
-                    print(f"[V2取数] 行情账号 {index + 1} 初始化失败 {error_code(exc)}")
+            if tried is not None:
+                if index in tried:
                     continue
+                tried.add(index)
+            suffix = self.accounts[index].id_suffix if self.accounts else ""
+            label = suffix or f"Index: {index + 1}"
+            # 合约信息仍由主进程读取。备用账号查询 Tick 时不用主进程的 SDK 登录态。
+            isolated = tried is not None and self.isolated_ticks(index)
+            if not isolated:
+                if index not in self.clients:
+                    account = self.accounts[index]
+                    try:
+                        self.clients[index] = self.factory(
+                            key=account.access_key, sn=account.access_secret
+                        )
+                    except Exception as exc:
+                        print(f"[V2取数] 行情账号 {label} 初始化失败 {error_code(exc)}")
+                        continue
+                self.market = self.clients[index]
             if self.index != index:
-                print(f"[V2切换] 使用行情账号 {index + 1}")
+                print(f"[V2切换] 使用行情账号 {label}")
             self.index = index
-            self.market = self.clients[index]
-            yield index
+            yield label
 
     def warn(self, message):
         self.warnings.append(message)
@@ -121,56 +257,10 @@ class LocalFirstMarket:
                 continue
             yield from self.fill_gap(exchange, instrument_id, left, right, save_zip_stream)
 
-    def query(self, exchange, instrument_id, left, right):
-        """SDK 可能在迭代中报错，也可能在日期条目的 hint 里返回错误。"""
-        for attempt in range(2):
-            rows = []
-            error = None
-            try:
-                result = self.market.get_tick_data(
-                    exchange=exchange,
-                    instrument_id=instrument_id,
-                    start_date=left.isoformat(),
-                    end_date=right.isoformat(),
-                )
-                # 迭代中途额度用完时，保留此前已返回的日期。
-                if isinstance(result, dict) and "date" in result:
-                    rows.append(result)
-                elif isinstance(result, dict):
-                    error = error_code(result)
-                else:
-                    rows.extend(result)
-            except Exception as exc:  # SDK 没有专用的权限和签名异常类型
-                error = error_code(exc)
-            expired = error == "REQUEST_EXPIRED" or any(
-                isinstance(row, dict)
-                and not row.get("url")
-                and error_code(row.get("hint")) == "REQUEST_EXPIRED"
-                for row in rows
-            )
-            if attempt or not expired:
-                break
-            print(f"[V2重试] {instrument_id} {left} 至 {right} 请求过期，重新查询")
-        received = {}
-        for row in rows:
-            if isinstance(row, dict) and not row.get("date") and row.get("hint"):
-                error = error_code(row["hint"])
-                continue
-            try:
-                day = date.fromisoformat(row["date"])
-            except (KeyError, TypeError, ValueError):
-                return {}, "Tick 清单日期无效"
-            if not left <= day < right:
-                return {}, "Tick 返回日期超出请求区间"
-            if day in received:
-                return {}, "Tick 清单日期重复"
-            received[day] = dict(row, date=day.isoformat())
-        return received, error
-
     def download(self, save_zip_stream, row, path):
         """先解压到同盘临时目录，避免失败留下半份 CSV 被当作命中。"""
         if not row.get("url"):
-            return "无下载地址 " + error_code(row.get("hint"))
+            return "无下载地址 " + error_code(row.get("hint") or row.get("code"))
         if save_zip_stream is None:
             return None
         print("[V2下载]", path.name)
@@ -189,39 +279,64 @@ class LocalFirstMarket:
         return None
 
     def fill_gap(self, exchange, instrument_id, left, right, save_zip_stream):
-        pending = [(left, right)]
-        received = {}
-        # 区分清单未查到和明确有文件但未下载。后者不能因下一账号返回空清单而漏报。
-        missing = {}
-        failed = {}
-        for index in self.use_accounts():
-            failed.clear()
-            for start, end in pending:
-                print(f"[V2查询] 行情账号 {index + 1} {instrument_id} {start} 至 {end}（不含结束日）")
-                rows, error = self.query(exchange, instrument_id, start, end)
+        # 失败后分裂出的日期段各自记录尝试过的账号。前一段耗尽账号不能跳过后一段。
+        todo = deque([(left, right, set(), "无可用行情账号")])
+        received, missing = {}, set()
+        while todo:
+            start, end, tried, reason = todo.popleft()
+            label = next(self.use_accounts(tried), None)
+            if label is None:
+                self.warn(f"{exchange}:{instrument_id} {start} 至 {end}（不含结束日）未补齐，{reason}")
+                continue
+
+            print(f"[V2查询] 行情账号 {label} {instrument_id} {start} 至 {end}（不含结束日）")
+            if self.isolated_ticks(self.index):
+                rows, error = self.tick_session.query(
+                    self.accounts[self.index], label, exchange, instrument_id, start, end
+                )
+            else:
+                rows, error = query_ticks(self.market, exchange, instrument_id, start, end)
+            if error:
+                print(f"[V2取数] 行情账号 {label} {instrument_id} 清单查询失败 {error}")
+
+            # 即使清单中有拒绝条目，也保留本批已签发的可用地址，不再向该账号请求失败日。
+            failed = {}
+            for day, row in sorted(rows.items()):
+                path = self.tick_path(exchange, instrument_id, day)
+                issue = self.download(save_zip_stream, row, path)
+                if issue:
+                    missing.add(day)
+                    failed[day] = issue
+                else:
+                    received[day] = row
+                    missing.discard(day)
+                    if save_zip_stream is not None:
+                        print(f"[V2落盘] 行情账号 {label} {instrument_id} {day} {path.stat().st_size} 字节")
+
+            for offset in range((end - start).days):
+                day = start + timedelta(days=offset)
+                if day in rows:
+                    continue
+                # 正常空清单可能是休市。曾明确返回过的失败日期不能因换号后漏列而消失。
                 if error:
-                    print(f"[V2取数] {instrument_id} 清单查询失败 {error}")
-                    for offset in range((end - start).days):
-                        day = start + timedelta(days=offset)
-                        if day not in rows:
-                            failed[day] = error
-                for day, row in sorted(rows.items()):
-                    path = self.tick_path(exchange, instrument_id, day)
-                    error = self.download(save_zip_stream, row, path)
-                    if error:
-                        missing[day] = error
-                        print(f"[V2取数] {instrument_id} {day} {error}")
-                    else:
-                        received[day] = row
-                        missing.pop(day, None)
-            failed.update(missing)
-            pending = list(date_ranges(failed))
-            if not pending:
-                break
-        for start, end in pending:
-            reasons = {error for day, error in failed.items() if start <= day < end}
-            reason = "、".join(sorted(reasons)) or "无可用行情账号"
-            self.warn(f"{exchange}:{instrument_id} {start} 至 {end}（不含结束日）未补齐，{reason}")
+                    failed[day] = error
+                elif day in missing:
+                    failed[day] = "清单未返回此前缺失的日期"
+            if failed:
+                first = min(failed)
+                print(
+                    f"[V2取数] 行情账号 {label} {instrument_id} {first} {failed[first]}，"
+                    f"待补 {len(failed)} 日"
+                )
+                # 当前失败段优先换号。轮完的段放队尾，先用已有账号查完其余日期再提示补号。
+                retries = []
+                for a, b in date_ranges(failed):
+                    reasons = {err for day, err in failed.items() if a <= day < b}
+                    retries.append((a, b, tried.copy(), "、".join(sorted(reasons))))
+                if len(tried) < len(self.accounts):
+                    todo.extendleft(reversed(retries))
+                else:
+                    todo.extend(retries)
         for day in sorted(received):
             yield received[day]
 
@@ -233,6 +348,10 @@ def local_first(engine, accounts=(), warnings=None, prompt=None):
     original = engine.Engine
     if not hasattr(original, "handle_tick_file"):
         raise RuntimeError("PythonLAB 引擎版本不兼容，已停止以避免全量请求")
+
+    # SDK 模块可以在新解释器导入。外部直接注入的行情对象仍按各自的工厂创建。
+    module = getattr(getattr(engine, "__spec__", None), "name", None)
+    session = TickSession(module) if accounts and module else None
 
     class LocalEngine(original):
         def __init__(self, *args, **kwargs):
@@ -253,20 +372,21 @@ def local_first(engine, accounts=(), warnings=None, prompt=None):
                 self.market_center = LocalFirstMarket(
                     self.market_center, self.config.cache_dir, accounts, factory, warnings, prompt
                 )
+            self.market_center.tick_session = session
             self.files = {}
             print("[V2缓存目录]", self.market_center.root)
 
         def handle_tick_file(self, exchange, instrument_id):
             """订阅阶段只下载缺口、登记文件，不解析半年行情。"""
             market = self.market_center
-            for index in market.use_accounts():
+            for label in market.use_accounts():
                 try:
                     self.set_instrument_data(exchange, instrument_id)
                     if hasattr(self, "instruments_data") and instrument_id not in self.instruments_data:
                         raise ValueError("未返回合约信息")
                     break
                 except Exception as exc:
-                    print(f"[V2取数] 行情账号 {index + 1} {instrument_id} 合约信息失败 {error_code(exc)}")
+                    print(f"[V2取数] 行情账号 {label} {instrument_id} 合约信息失败 {error_code(exc)}")
             else:
                 market.warn(f"{exchange}:{instrument_id} 无合约信息，跳过该合约")
                 return
@@ -305,6 +425,8 @@ def local_first(engine, accounts=(), warnings=None, prompt=None):
     class DailyFrame(original_frame):
         async def tick(self):
             """自然日只控制内存窗口。交易日、账户、策略和调度器跨文件连续运行。"""
+            if session is not None:
+                session.close()
             lab = self.engine
             lab.strategy = self.strategy
             scheduler = engine.Scheduler("PythonGO")
@@ -352,3 +474,5 @@ def local_first(engine, accounts=(), warnings=None, prompt=None):
     finally:
         engine.Engine = original
         engine.BacktestingFrame = original_frame
+        if session is not None:
+            session.close()

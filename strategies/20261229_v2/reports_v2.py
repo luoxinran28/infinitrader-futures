@@ -1147,7 +1147,9 @@ def load_accounts():
         if not key or not secret:
             raise ValueError(f"accounts_v2.json 第 {index} 项密钥未填完整")
         if key not in seen:
-            accounts.append(DownloadAccount(key, secret))
+            account_id = row.get("ID")
+            suffix = str(account_id).strip()[-4:] if account_id is not None else ""
+            accounts.append(DownloadAccount(key, secret, suffix))
             seen.add(key)
     if accounts:
         return accounts

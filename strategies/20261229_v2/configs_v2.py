@@ -31,14 +31,19 @@ class Product:
 
 
 # ===== 回测分组 · 切换时只保留一行启用，保存后重新运行 strategies_v2.py =====
-ACTIVE_PRODUCTS = ("au", "ru")  # 第一组：黄金、天然橡胶，共 8 个合约。
+ACTIVE_PRODUCTS = ("au", "ag")  # 黄金、白银，共 14 个合约。
+# ACTIVE_PRODUCTS = ("ag", "p")  # 白银、棕榈油，共 12 个合约。
+# ACTIVE_PRODUCTS = ("au", "ru")  # 第一组：黄金、天然橡胶，共 8 个合约。
 # ACTIVE_PRODUCTS = ("jd", "p")  # 第二组：鸡蛋、棕榈油，共 6 个合约。
 
-# 两组共用品种规格。按日历事先列出候选月份，不能把期末主力回填到过去。
-PRODUCT_NAMES = {"au": "黄金", "ru": "天然橡胶", "jd": "鸡蛋", "p": "棕榈油"}
+# 各组共用品种规格。按日历事先列出候选月份，不能把期末主力回填到过去。
+PRODUCT_NAMES = {"au": "黄金", "ag": "白银", "ru": "天然橡胶", "jd": "鸡蛋", "p": "棕榈油"}
+SILVER_MONTHS = ("2608", "2609", "2610", "2611", "2612", "2701", "2702", "2703", "2704")
 SEASONAL_MONTHS = ("2609", "2701", "2705")
 ALL_PRODUCTS = {
     "au": Product("SHFE", "precious", "0230", 1000, 0.02, ("2608", "2610", "2612", "2702", "2704")),
+    # 白银每手 15 千克，每跳 1 元/千克，与黄金共用贵金属风险预算。
+    "ag": Product("SHFE", "precious", "0230", 15, 1, SILVER_MONTHS),
     "ru": Product("SHFE", "rubber", "2300", 10, 5, SEASONAL_MONTHS),
     # 鸡蛋每手 5 吨，按每 500 千克报价，价格每变动 1 元每手损益为 10 元。
     "jd": Product("DCE", "eggs", "", 10, 1, SEASONAL_MONTHS),
